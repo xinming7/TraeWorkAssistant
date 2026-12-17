@@ -1,17 +1,18 @@
 import { useEffect, useRef, useState } from 'react';
-import { FolderSearch, Save, Clock3, MapPin, ShieldCheck, RefreshCw, Timer, Coins, Database, CalendarCheck } from 'lucide-react';
+import { FolderSearch, Save, ShieldCheck, RefreshCw, Timer, Coins, CalendarCheck, SlidersHorizontal, ListChecks } from 'lucide-react';
 import PageHeader from '../../components/PageHeader';
 import { Badge } from '../../components/ui';
 import { api } from '../../lib/tauri';
 import { useAppStore } from '../../store';
 import type { AppLocate, DoubaoRenewSummary } from '../../types';
+import { RENEW_STATUS_LABEL } from '../../lib/doubaoRenewStatus';
 
-/** 豆包环境配置：应用位置配置 + 会话保活 + 会员额度接口 */
+/** 豆包环境配置：两列布局（对齐 Trae 环境配置页）——
+ *  左列「通用配置」（应用位置 / 快照设置 / 接口端点），右列「任务配置」（会话保活 / 额度巡检 / 每日签到）。 */
 export default function DoubaoSettings() {
   const settings = useAppStore((s) => s.settings);
   const saveSettings = useAppStore((s) => s.saveSettings);
   const pushToast = useAppStore((s) => s.pushToast);
-  // F-75 M2-2.4：schtasks 注册入口按平台标志隐藏（mac 由内置调度器覆盖）
   const platform = useAppStore((s) => s.platform);
 
   const [locate, setLocate] = useState<AppLocate | null>(null);
@@ -22,8 +23,6 @@ export default function DoubaoSettings() {
   // ── 会话保活 ──
   const [renewUrl, setRenewUrl] = useState('');
   const [taskTime, setTaskTime] = useState('09:00');
-  // 'error'（审查修复：恢复基线 error 态——查询失败 ≠ 未注册，伪装成未注册会误导
-  // 用户重复注册；amber「状态未知」+ 重试按钮区分展示）
   const [taskState, setTaskState] = useState<'loading' | 'registered' | 'not_registered' | 'error'>('loading');
   const [taskTimeShown, setTaskTimeShown] = useState('');
   const [running, setRunning] = useState(false);
@@ -36,13 +35,6 @@ export default function DoubaoSettings() {
   const [quotaTaskState, setQuotaTaskState] = useState<'loading' | 'registered' | 'not_registered' | 'error'>('loading');
   const [quotaTaskTimeShown, setQuotaTaskTimeShown] = useState('');
 
-  // ── 额度数据同步（审查修复：恢复被误删的配置入口——后端 scheduler 仍注册
-  // doubao-sync 并消费 doubao_sync_mode/hours/hhmm，UI 缺失则存量配置不可见、
-  // 新用户无法关闭每 2h 远端同步）
-  const [syncMode, setSyncMode] = useState('every_hours');
-  const [syncHours, setSyncHours] = useState('2');
-  const [syncHhmm, setSyncHhmm] = useState('23:50');
-
   // ── 快照设置（C4：IndexedDB 可选纳入）──
   const [includeIdb, setIncludeIdb] = useState(false);
 
@@ -54,22 +46,21 @@ export default function DoubaoSettings() {
   const [checkinTaskTime, setCheckinTaskTime] = useState('09:15');
   const [checkinTaskState, setCheckinTaskState] = useState<'loading' | 'registered' | 'not_registered' | 'error'>('loading');
   const [checkinTaskTimeShown, setCheckinTaskTimeShown] = useState('');
+  // 应用内每日签到的签到时刻（单源 settings.doubao_checkin_hhmm）：纯应用内调度（不注册 schtasks）用户的修改入口，
+  // 与上方 checkinTaskTime（Windows 计划任务注册时刻）是两个独立输入框
+  const [checkinHhmm, setCheckinHhmm] = useState('09:15');
   // 随机签到（doubao_checkin_random）：开启后每天为每账号规划随机时刻，固定时刻不生效
   const [checkinRandom, setCheckinRandom] = useState(false);
-  const [checkinRunning, setCheckinRunning] = useState(false);
-  const [checkinEnabled, setCheckinEnabled] = useState(true);
-  // 输入框对齐真实注册时刻（审查修复：恢复基线防呆——已注册 15:00 的用户打开页面
-  // 直接点注册会以初始 09:15 覆盖既有计划任务）；编辑中/聚焦中不打回
+  // 回写打回防护：checkinTaskTime 编辑期间（脏标记或输入框聚焦中）refresh 不回填覆盖，注册成功后复位恢复收敛
   const checkinTimeDirtyRef = useRef(false);
   const checkinTaskTimeInputRef = useRef<HTMLInputElement>(null);
-  // 应用内签到调度时刻（doubao_checkin_hhmm）：独立于 Windows 计划任务时间可改。
-  // checkinHhmm = 已保存生效值；checkinHhmmDraft = 输入草稿（合法才提交保存）
-  const [checkinHhmm, setCheckinHhmm] = useState('09:15');
-  const [checkinHhmmDraft, setCheckinHhmmDraft] = useState('09:15');
-  // probe 自动保活开关（main 2026-11-06，方案 A，默认开）：签到前 probe 缺失/过期时自动
-  // 开代理 + 切客户端抓包对齐（710010702 设备指纹缺失的自愈链）
+  // ── 豆包数据同步（额度巡检定时远端拉取 → 池回写；页面读本地） ──
+  const [syncMode, setSyncMode] = useState('every_hours');
+  const [syncHours, setSyncHours] = useState('2');
+  const [syncHhmm, setSyncHhmm] = useState('23:50');
+  const [checkinRunning, setCheckinRunning] = useState(false);
+  const [checkinEnabled, setCheckinEnabled] = useState(true);
   const [probeAutoKeepalive, setProbeAutoKeepalive] = useState(true);
-  // probe 保活等待窗口秒数（main 3.9.4 审查修复 #3，草稿输入态；落库见 changeProbeKeepaliveWaitSecs）
   const [probeKeepaliveWaitSecs, setProbeKeepaliveWaitSecs] = useState('');
 
   const toggleIncludeIdb = async (v: boolean) => {
@@ -88,16 +79,14 @@ export default function DoubaoSettings() {
     }
   };
 
-  // 应用内调度器 doubao-keepalive 开关（issue #147）；Windows 计划任务仅该平台存在，提示按平台条件显示
+  // 应用内调度器 doubao-keepalive 开关（issue #147）：不影响已注册的 Windows 计划任务
   const toggleKeepalive = async (v: boolean) => {
     setKeepaliveEnabled(v);
     try {
       await saveSettings({ doubao_keepalive_enabled: v });
       pushToast(
         'success',
-        v
-          ? '已开启：应用内调度恢复每日会话续期'
-          : `已关闭：应用内调度不再每日拉起豆包执行续期${platform === 'windows' ? '（不影响已注册的 Windows 计划任务）' : ''}`,
+        v ? '已开启：应用内调度恢复每日会话续期' : '已关闭：应用内调度不再每日拉起豆包执行续期（不影响已注册的 Windows 计划任务）',
       );
     } catch (err) {
       setKeepaliveEnabled(!v);
@@ -112,9 +101,7 @@ export default function DoubaoSettings() {
       await saveSettings({ doubao_quota_enabled: v });
       pushToast(
         'success',
-        v
-          ? '已开启：应用内调度恢复每日额度巡检'
-          : `已关闭：应用内调度不再执行每日额度巡检${platform === 'windows' ? '（不影响已注册的 Windows 计划任务）' : ''}`,
+        v ? '已开启：应用内调度恢复每日额度巡检' : '已关闭：应用内调度不再执行每日额度巡检（不影响已注册的 Windows 计划任务）',
       );
     } catch (err) {
       setQuotaEnabled(!v);
@@ -129,9 +116,7 @@ export default function DoubaoSettings() {
       await saveSettings({ doubao_checkin_enabled: v });
       pushToast(
         'success',
-        v
-          ? '已开启：应用内调度恢复每日自动签到'
-          : `已关闭：应用内调度不再执行每日自动签到${platform === 'windows' ? '；已注册的 Windows 计划任务同样停用（到点自动跳过，零网络请求）' : ''}`,
+        v ? '已开启：应用内调度恢复每日自动签到' : '已关闭：应用内调度不再执行每日自动签到（已注册的 Windows 计划任务到点将自动跳过）',
       );
     } catch (err) {
       setCheckinEnabled(!v);
@@ -139,41 +124,8 @@ export default function DoubaoSettings() {
     }
   };
 
-  // 应用内签到调度时刻（doubao_checkin_hhmm）：草稿态输入，合法 HH:MM 才落盘，
-  // 调度器下轮生效（与上方开关同款模式）。受控直存会在清空/中间态瞬间把
-  // 已保存值回写输入框（用户改不了时刻），故拆 draft 与已保存值。
-  // 审查修复：保存失败回滚已落 UI 的时刻（对齐 toggle* 失败回滚模式）+
-  // 序号守卫（连续快速改两个时刻时乱序落库只认最后一次输入，防 UI 与库内值分叉）
-  const checkinHhmmSaveSeqRef = useRef(0);
-  // 最后落库成功值（审查修复：回滚目标不再取「UI 上一值」——连续两次保存均失败时
-  // 上一值也可能是未落库草稿，回滚会驻留错误值）
-  const checkinHhmmSavedRef = useRef('09:15');
-  const saveCheckinHhmm = (v: string) => {
-    setCheckinHhmmDraft(v);
-    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(v)) return;
-    const seq = ++checkinHhmmSaveSeqRef.current;
-    setCheckinHhmm(v);
-    void (async () => {
-      try {
-        await saveSettings({ doubao_checkin_hhmm: v });
-        checkinHhmmSavedRef.current = v;
-      } catch {
-        // 仅最后一次输入的失败执行回滚（乱序完成时旧请求不打回新值）；
-        // store.saveSettings 失败时已 pushToast 错误详情，此处不再重复弹
-        if (seq === checkinHhmmSaveSeqRef.current) {
-          setCheckinHhmm(checkinHhmmSavedRef.current);
-          setCheckinHhmmDraft(checkinHhmmSavedRef.current);
-        }
-      }
-    })();
-  };
-
-  // 失焦时草稿仍非法（清空/半截输入）：回弹为已保存合法值
-  const commitCheckinHhmm = () => {
-    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(checkinHhmmDraft)) setCheckinHhmmDraft(checkinHhmm);
-  };
-
-  // probe 自动保活开关（main 2026-11-06，方案 A，默认开）
+  // probe 自动保活开关（方案 A，2026-11-06，默认开）：签到前 probe 缺失/过期时自动
+  // 开代理 + 切客户端抓包对齐（710010702 设备指纹缺失的自愈链）
   const toggleProbeAutoKeepalive = async (v: boolean) => {
     setProbeAutoKeepalive(v);
     try {
@@ -272,6 +224,29 @@ export default function DoubaoSettings() {
       setSyncHhmm(settings?.doubao_sync_hhmm || '23:50');
     }
   };
+  // 应用内签到时刻（单源 doubao_checkin_hhmm）：交互对齐 syncHhmm（onChange 暂存、失焦校验后保存）。
+  // 审查 #18：失败回滚 UI 时刻（对齐同文件开关的回滚模式）+ 并发序号守卫（失焦连发时
+  // 仅最后请求可提示成功/回滚，避免慢请求迟到覆盖新值）。
+  // 回滚目标 = store.settings（最后成功落库值；saveSettings 失败时已先回滚 store
+  // 再 rethrow，此处读到的是落库值而非 UI 草稿，连续失败不漂移，审查 M-7④）
+  const checkinHhmmSeqRef = useRef(0);
+  const changeCheckinHhmm = async (v: string) => {
+    setCheckinHhmm(v);
+    if (!/^([01]\d|2[0-3]):([0-5]\d)$/.test(v)) {
+      pushToast('warn', '时间格式应为 HH:MM（如 09:15，已保持原值）');
+      // 校验失败回弹已保存值：输入框不驻留非法草稿（审查 M-7①）
+      setCheckinHhmm(settings?.doubao_checkin_hhmm || '09:15');
+      return;
+    }
+    const seq = ++checkinHhmmSeqRef.current;
+    try {
+      await saveSettings({ doubao_checkin_hhmm: v });
+      if (seq === checkinHhmmSeqRef.current) pushToast('success', `应用内签到时刻已保存（每日 ${v}）`);
+    } catch {
+      // store.saveSettings 失败时已 pushToast 错误详情；此处回滚 UI 时刻并阻断成功提示
+      if (seq === checkinHhmmSeqRef.current) setCheckinHhmm(settings?.doubao_checkin_hhmm || '09:15');
+    }
+  };
 
   // 随机签到开关（doubao_checkin_random）：对齐 toggleCheckinEnabled 的失败回滚模式
   const changeCheckinRandom = async (v: boolean) => {
@@ -320,12 +295,15 @@ export default function DoubaoSettings() {
         const shown = s.slice('registered:'.length);
         setCheckinTaskState('registered');
         setCheckinTaskTimeShown(shown);
-        // 输入框对齐真实注册时刻（审查修复：恢复基线防呆——settings 漂移/默认值
-        // 09:15 与 schtasks 实际注册时刻（如 15:00）各说各话，直接点注册会覆盖）；
-        // 用户正在编辑（脏标记或输入框聚焦中）时不打回
+        // 输入框对齐真实注册时刻（2026-10-31 修复：此前读 settings 默认值 09:15，
+        // 与 schtasks 实际注册时刻（如 15:00）各说各话）；settings 漂移时一并收敛
         if (/^([01]\d|2[0-3]):([0-5]\d)$/.test(shown)) {
+          // 用户正在编辑注册时刻（脏标记或输入框聚焦中）时不打回；注册成功复位脏标记后恢复收敛
           if (!checkinTimeDirtyRef.current && document.activeElement !== checkinTaskTimeInputRef.current) {
             setCheckinTaskTime(shown);
+            if (settings?.doubao_checkin_hhmm !== shown) {
+              void saveSettings({ doubao_checkin_hhmm: shown });
+            }
           }
         }
       } else {
@@ -367,27 +345,15 @@ export default function DoubaoSettings() {
       if (cur.sync_mode && cur.sync_mode !== prev.sync_mode) setSyncMode(cur.sync_mode);
       if (cur.sync_hours && cur.sync_hours !== prev.sync_hours) setSyncHours(cur.sync_hours);
       if (cur.sync_hhmm && cur.sync_hhmm !== prev.sync_hhmm) setSyncHhmm(cur.sync_hhmm);
-      if (cur.checkin_hhmm && cur.checkin_hhmm !== prev.checkin_hhmm) {
-        setCheckinHhmm(cur.checkin_hhmm);
-        // mac 草稿模型同步：draft 与已保存值基线一并推进（对齐 HEAD 回填口径）
-        setCheckinHhmmDraft(cur.checkin_hhmm);
-        checkinHhmmSavedRef.current = cur.checkin_hhmm;
-      }
+      if (cur.checkin_hhmm && cur.checkin_hhmm !== prev.checkin_hhmm) setCheckinHhmm(cur.checkin_hhmm);
       if (cur.probe_wait_secs && cur.probe_wait_secs !== prev.probe_wait_secs) setProbeKeepaliveWaitSecs(cur.probe_wait_secs);
-      // macos_main 合并审查 Low：他端把该值清为 null/0 时同步清空本页草稿——
-      // 只在非空时回填会让输入框残留旧数字，失焦把旧草稿重新落库（「他端清空」复活）
-      else if (!cur.probe_wait_secs && prev.probe_wait_secs) setProbeKeepaliveWaitSecs('');
     }
     prevTextSettingsRef.current = cur;
-    // 审查修复（P2）：schtasks 状态查询仅 Windows 发起——mac 上后端恒 Err，
-    // catch 静默吞掉徒增无谓 IPC；注册卡片本就按平台隐藏
-    if (platform === 'windows') {
-      void refreshTaskStatus();
-      void refreshQuotaTaskStatus();
-      void refreshCheckinTaskStatus();
-    }
+    void refreshTaskStatus();
+    void refreshQuotaTaskStatus();
+    void refreshCheckinTaskStatus();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [platform, settings?.doubao_path, settings?.doubao_renew_url, settings?.doubao_quota_url, settings?.doubao_snapshot_include_idb, settings?.doubao_keepalive_enabled, settings?.doubao_quota_enabled, settings?.doubao_checkin_enabled, settings?.doubao_checkin_hhmm, settings?.doubao_checkin_random, settings?.doubao_sync_mode, settings?.doubao_sync_hours, settings?.doubao_sync_hhmm, settings?.doubao_probe_auto_keepalive, settings?.doubao_probe_keepalive_wait_secs]);
+  }, [settings?.doubao_path, settings?.doubao_renew_url, settings?.doubao_quota_url, settings?.doubao_snapshot_include_idb, settings?.doubao_keepalive_enabled, settings?.doubao_quota_enabled, settings?.doubao_checkin_enabled, settings?.doubao_probe_auto_keepalive, settings?.doubao_probe_keepalive_wait_secs]);
 
   const detect = async () => {
     setDetecting(true);
@@ -399,7 +365,7 @@ export default function DoubaoSettings() {
         await saveSettings({ doubao_path: r.exe });
         pushToast('success', `已自动定位豆包（${r.source === 'settings' ? '手动指定' : r.source === 'registry' ? '注册表' : r.source === 'default' ? '默认路径' : '进程反查'}）`);
       } else {
-        pushToast('info', '未检测到豆包安装，请手动指定豆包客户端路径');
+        pushToast('info', '未检测到豆包安装，请手动指定 Doubao.exe 路径');
       }
     } catch (err) {
       pushToast('error', `检测失败：${String(err)}`);
@@ -449,10 +415,9 @@ export default function DoubaoSettings() {
   };
 
   const registerTask = async () => {
-    // Low 修复（审查 L39）：收紧为合法时刻（原 `^\d{2}:\d{2}$` 放行 99:99，
-    // 任务注册成功但永不触发）——小时 00-23、分钟 00-59
-    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(taskTime)) {
-      pushToast('warn', '时间格式应为合法的 HH:MM（00:00–23:59）');
+    // 审查修复（L39）：收紧为合法 HH:MM（小时 00-23、分钟 00-59），防止 99:99 之类通过校验后注册成功却永不触发
+    if (!/^([01]\d|2[0-3]):([0-5]\d)$/.test(taskTime)) {
+      pushToast('warn', '时间格式应为 HH:MM');
       return;
     }
     try {
@@ -475,9 +440,9 @@ export default function DoubaoSettings() {
   };
 
   const registerQuotaTask = async () => {
-    // Low 修复（审查 L39）：同上收紧为合法时刻
-    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(quotaTaskTime)) {
-      pushToast('warn', '时间格式应为合法的 HH:MM（00:00–23:59）');
+    // 审查修复（L39）：同上收紧为合法 HH:MM
+    if (!/^([01]\d|2[0-3]):([0-5]\d)$/.test(quotaTaskTime)) {
+      pushToast('warn', '时间格式应为 HH:MM');
       return;
     }
     try {
@@ -506,7 +471,7 @@ export default function DoubaoSettings() {
     }
     try {
       await api.doubao.checkinTaskRegister(checkinTaskTime);
-      checkinTimeDirtyRef.current = false; // 注册成功：复位脏标记，随后的 refresh 恢复「按真实注册时刻回填收敛」
+      checkinTimeDirtyRef.current = false; // 注册成功：复位脏标记，让随后的 refresh 恢复「按真实注册时刻回填收敛」
       await refreshCheckinTaskStatus();
       pushToast('success', `每日签到任务已注册（每日 ${checkinTaskTime}）`);
     } catch (err) {
@@ -528,14 +493,10 @@ export default function DoubaoSettings() {
     setCheckinRunning(true);
     try {
       // 返回契约：batch → { ok, total, success, already, failed, reward_total, errors, finished_at }；
-      // 后端 run_batch 在 failed>0 时返回 Err（"豆包签到：N 成功 / N 已领 / N 失败：…"），
-      // 部分成功走 catch；空池 → { ok, skipped: "无豆包账号", skipped_empty_pool: true }
-      //（奖励型任务豁免，调度器对后者不 mark_run；前端双字段统一判定）。
-      // P3-12 审查修复：skipped 双态——字符串=整轮跳过（Busy/空池），数字=批内
-      // 跳过账号计数（部分成功成功轮正常返回）；数字态不得进「签到跳过」分支
+      // 空池 → { ok, skipped: "无豆包账号", skipped_empty_pool: true }（奖励型任务豁免，
+      // 调度器对后者不 mark_run；前端双字段统一判定，只判 skipped 会漏掉豁免语义）
       const r = (await api.doubao.checkinRun()) as {
-        skipped?: string | number;
-        skipped_reason?: string;
+        skipped?: string;
         skipped_empty_pool?: boolean;
         total?: number;
         success?: number;
@@ -543,32 +504,16 @@ export default function DoubaoSettings() {
         failed?: number;
         reward_total?: number;
       };
-      // P3-12 审查修复：skipped 双态——字符串=整轮跳过（Busy/空池），数字=批内
-      // 跳过账号计数（部分成功成功轮正常返回）；数字态不得进「签到跳过」分支
-      const wholeRoundSkipped = typeof r.skipped === 'string';
-      if (wholeRoundSkipped || r.skipped_empty_pool) {
-        pushToast(
-          'info',
-          `签到跳过：${r.skipped ?? '无豆包账号'}${r.skipped_reason ? `（${r.skipped_reason}）` : ''}`,
-        );
+      if (r.skipped ?? r.skipped_empty_pool) {
+        pushToast('info', `签到跳过：${r.skipped ?? '无豆包账号'}`);
       } else {
-        const skipCount = typeof r.skipped === 'number' ? r.skipped : 0;
         pushToast(
           'success',
-          `签到完成：共 ${r.total ?? 0} 个账号，成功 ${r.success ?? 0} · 已签 ${r.already ?? 0} · 失败 ${r.failed ?? 0}${
-            skipCount > 0 ? ` · 跳过 ${skipCount}` : ''
-          }，新增额度 +${r.reward_total ?? 0}`,
+          `签到完成：共 ${r.total ?? 0} 个账号，成功 ${r.success ?? 0} · 已签 ${r.already ?? 0} · 失败 ${r.failed ?? 0}，新增额度 +${r.reward_total ?? 0}`,
         );
       }
     } catch (err) {
-      const msg = String(err);
-      // 部分成功也走 Err：识别汇总串降级 warn，避免把部分成功报成整体失败
-      const m = msg.match(/豆包签到：(\d+) 成功 \/ (\d+) 已领 \/ (\d+) 失败/);
-      if (m) {
-        pushToast('warn', `签到完成：成功 ${m[1]} · 已签 ${m[2]} · 失败 ${m[3]}，详见签到记录`);
-      } else {
-        pushToast('error', `签到失败：${msg}`);
-      }
+      pushToast('error', `签到失败：${String(err)}`);
     } finally {
       setCheckinRunning(false);
     }
@@ -597,470 +542,448 @@ export default function DoubaoSettings() {
     <div className="animate-fade-in">
       <PageHeader
         title="豆包 · 环境配置"
-        desc="应用位置、快照设置、会话保活与会员额度接口"
+        desc="通用配置（应用位置 / 快照 / 接口端点）与任务配置（保活 / 额度巡检 / 每日签到）"
       />
 
-      {/* 应用位置配置 */}
-      <div className="mt-5 card p-4">
-        <div className="mb-3 flex items-center gap-2">
-          <MapPin size={16} className="text-violet-500" />
-          <span className="text-sm font-medium">应用位置配置</span>
-          {locate?.exe && <Badge tone="green">已定位</Badge>}
-        </div>
-
-        <div className="space-y-2 text-xs text-slate-500">
-          <p>
-            数据目录：<code className="rounded bg-slate-100 px-1 font-mono dark:bg-zinc-800">{locate?.user_data_dir ?? (platform === 'macos' ? '~/Library/Application Support/Doubao' : '%LOCALAPPDATA%\\Doubao\\User Data')}</code>
-            {locate?.version ? ` · 版本 ${locate.version}` : ''}
-          </p>
-        </div>
-
-        <div className="mt-3 flex items-center gap-2">
-          <input
-            value={path}
-            onChange={(e) => setPath(e.target.value)}
-            placeholder={platform === 'macos'
-              ? 'Doubao.app 完整路径（如 /Applications/Doubao.app）'
-              : 'Doubao.exe 完整路径（如 C:\\Users\\<user>\\AppData\\Local\\Doubao\\Application\\Doubao.exe）'}
-            className="input flex-1 font-mono text-xs"
-          />
-          <button onClick={() => void detect()} disabled={detecting} className="btn-outline shrink-0">
-            <FolderSearch size={15} /> {detecting ? '检测中…' : '自动检测'}
-          </button>
-          <button onClick={() => void save()} disabled={saving} className="btn-outline shrink-0">
-            <Save size={15} /> {saving ? '保存中…' : '保存'}
-          </button>
-        </div>
-
-        <p className="mt-2 text-xs text-slate-400">
-          自动检测顺序：手动指定 → {platform === 'macos' ? '应用 bundle 定位' : '注册表卸载键'} → 默认路径 → 运行进程反查。
-        </p>
-      </div>
-
-      {/* 会话保活 */}
-      <div className="mt-4 card p-4">
-        <div className="mb-3 flex items-center gap-2">
-          <Clock3 size={16} className="text-emerald-500" />
-          <span className="text-sm font-medium">会话保活</span>
-        </div>
-
-        <div className="space-y-3 text-xs text-slate-500">
-          <p>
-            续期原理：字节 passport 为 <b>sid_guard 30 天滑动续期</b>。实测豆包桌面客户端 cookie 为客户端级加密
-            （外部无法离线续写），因此<b>主路径为每日保活</b>——注册定时任务后自动「启动豆包 8 秒 → 优雅关闭」，
-            由客户端自己联网刷新会话；运行中则自动跳过。此外可对池内<b>明文 sessionid 凭证</b>（代理抓包自动写入或手动录入，账号管理 → 编辑 → 会话凭证可查看）做探活巡检。
-          </p>
-
-          {/* 保活端点（对明文凭证的探活生效：manual / proxy 来源均可） */}
-          <div className="flex items-center gap-2">
-            <span className="shrink-0 text-slate-500">保活端点</span>
-            <input
-              value={renewUrl}
-              onChange={(e) => setRenewUrl(e.target.value)}
-              placeholder="https://www.doubao.com/info/v2/（默认，探活巡检用；KeepAlive 不依赖此项）"
-              className="input flex-1 font-mono text-xs"
-            />
-            <button onClick={() => void saveRenewUrl()} className="btn-outline shrink-0">
-              <Save size={14} /> 保存
-            </button>
+      <div className="mt-5 grid items-start gap-4 md:grid-cols-2">
+        {/* 左列：通用配置（应用位置 + 快照设置 + 接口端点） */}
+        <section className="card p-4">
+          <div className="mb-3 flex items-center gap-2">
+            <SlidersHorizontal size={16} className="text-emerald-500" />
+            <h2 className="font-medium">通用配置</h2>
           </div>
 
-          {/* 定时任务（schtasks 仅 Windows；mac 隐藏，保活由内置调度器 + 手动巡检覆盖） */}
-          <div className={`flex flex-wrap items-center gap-2 ${platform !== 'windows' ? 'hidden' : ''}`}>
-            <span className="shrink-0 text-slate-500">每日任务</span>
-            <input
-              value={taskTime}
-              onChange={(e) => setTaskTime(e.target.value)}
-              placeholder="HH:MM"
-              className="input w-24 text-xs"
-            />
-            <button onClick={() => void registerTask()} className="btn-outline shrink-0">
-              <Timer size={14} /> 注册
-            </button>
-            {taskState === 'registered' && (
-              <>
-                <Badge tone="green">已注册 {taskTimeShown}</Badge>
-                <button onClick={() => void unregisterTask()} className="btn-ghost text-rose-500">
-                  注销
-                </button>
-              </>
-            )}
-            {taskState === 'not_registered' && <Badge tone="slate">未注册</Badge>}
-            {taskState === 'error' && (
-              <>
-                <Badge tone="amber">状态未知</Badge>
-                <button onClick={() => void refreshTaskStatus()} className="btn-ghost">
-                  重试
-                </button>
-              </>
-            )}
+          <h3 className="mb-1 font-medium">应用位置</h3>
+          <div className="space-y-2 text-xs text-slate-500">
+            <p>
+              数据目录：<code className="rounded bg-slate-100 px-1 font-mono dark:bg-zinc-800">{locate?.user_data_dir ?? (platform === 'macos' ? '~/Library/Application Support/Doubao' : '%LOCALAPPDATA%\\Doubao\\User Data')}</code>
+              {locate?.version ? ` · 版本 ${locate.version}` : ''}
+              {locate?.exe && <span className="ml-2"><Badge tone="green">已定位</Badge></span>}
+            </p>
+            <div className="flex items-center gap-2">
+              <input
+                value={path}
+                onChange={(e) => setPath(e.target.value)}
+                placeholder={platform === 'macos'
+                ? 'Doubao.app 完整路径（如 /Applications/Doubao.app）'
+                : 'Doubao.exe 完整路径（如 C:\\Users\\<user>\\AppData\\Local\\Doubao\\Application\\Doubao.exe）'}
+                className="input flex-1 font-mono text-xs"
+              />
+              <button onClick={() => void detect()} disabled={detecting} className="btn-outline shrink-0">
+                <FolderSearch size={15} /> {detecting ? '检测中…' : '自动检测'}
+              </button>
+              <button onClick={() => void save()} disabled={saving} className="btn-outline shrink-0">
+                <Save size={15} /> {saving ? '保存中…' : '保存'}
+              </button>
+            </div>
+            <p className="text-slate-400">自动检测顺序：手动指定 → {platform === 'macos' ? '应用 bundle 定位' : '注册表卸载键'} → 默认路径 → 运行进程反查。</p>
           </div>
 
-          {/* 应用内每日调度开关（issue #147）：关闭后不再每日拉起客户端；无账号/客户端缺失时自动跳过 */}
-          <label className="flex cursor-pointer items-start gap-2.5">
-            <input
-              type="checkbox"
-              checked={keepaliveEnabled}
-              onChange={(e) => void toggleKeepalive(e.target.checked)}
-              className="mt-0.5 h-4 w-4 shrink-0 accent-emerald-500"
-            />
-            <span>
-              <span className="font-medium text-slate-600 dark:text-zinc-200">应用内每日调度（每日 09:20 启动豆包续期）</span>
-              <span className="mt-0.5 block leading-relaxed">
-                {/* macOS 兼容：「每日任务」schtasks 卡仅 Windows 渲染，跨平台引用不可见元素会误导 */}
-                {`关闭后应用内调度器不再执行会话每日续期（不再拉起客户端）${platform === 'windows' ? '；与上方「每日任务」（Windows 计划任务）相互独立' : ''}。无豆包账号或未找到豆包客户端时自动跳过，不记失败、不推送通知。`}
+          <h3 className="mb-1 mt-4 font-medium">快照设置</h3>
+          <div className="space-y-3 text-xs text-slate-500">
+            <p>
+              快照自带<b>版本元数据</b>（schemaVersion + 豆包内核版本），恢复前自动校验完整性（leveldb 结构），
+              豆包升级后若旧快照不兼容会中止并提示重新保存；在「账号管理」悬停快照列可查看版本信息。
+            </p>
+            <label className="flex cursor-pointer items-start gap-2.5">
+              <input
+                type="checkbox"
+                checked={includeIdb}
+                onChange={(e) => void toggleIncludeIdb(e.target.checked)}
+                className="mt-0.5 h-4 w-4 shrink-0 accent-sky-500"
+              />
+              <span>
+                <span className="font-medium text-slate-600 dark:text-zinc-200">快照纳入 IndexedDB（对话历史等完整状态）</span>
+                <span className="mt-0.5 block leading-relaxed">
+                  默认排除以控制体积。开启后，保存/切换会把 Default/IndexedDB 一并纳入快照，
+                  对话历史等完整状态随账号迁移；代价是快照体积明显增大（可达数百 MB），保存/切换耗时也会变长。
+                  已有快照需重新「保存当前登录态」后才会纳入。
+                </span>
               </span>
-            </span>
-          </label>
-
-          {/* 手动巡检 */}
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="shrink-0 text-slate-500">手动巡检</span>
-            <button onClick={() => void runRenew(false)} disabled={running} className="btn-outline shrink-0">
-              <ShieldCheck size={14} /> {running ? '巡检中…' : '探活巡检'}
-            </button>
-            <button onClick={() => void runRenew(true)} disabled={running} className="btn-outline shrink-0">
-              <RefreshCw size={14} /> Cookie 诊断
-            </button>
-            {/* 指向 schtasks 卡的提示仅 Windows 显示（mac 该卡隐藏，巡检本身即兜底） */}
-            {platform === 'windows' && <span className="text-slate-400">每日保活任务见上方「每日任务」</span>}
+            </label>
           </div>
 
-          {/* 巡检结果 */}
-          {summary && (
-            <div className="rounded-lg border border-slate-200 p-3 dark:border-zinc-700">
-              <div className="mb-1 text-xs font-medium text-slate-600 dark:text-zinc-300">
-                {summary.finished_at} · {summary.mode === 'full' ? `巡检（${summary.renew_url}）` : '仅同步'}
-                {summary.sync ? ` · Cookie 同步 ${summary.sync.synced} 个` : ''}
-              </div>
-              {summary.renew && (
-                <div className="mb-1 text-xs text-slate-500">
-                  有效 {summary.renew.ok} · 过期 {summary.renew.expired} · 异常 {summary.renew.error} · 跳过 {summary.renew.skipped}
-                </div>
+          <h3 className="mb-1 mt-4 font-medium">接口端点</h3>
+          <div className="space-y-3 text-xs text-slate-500">
+            {/* 保活端点（对明文凭证的探活生效：manual / proxy 来源均可） */}
+            <div className="flex items-center gap-2">
+              <span className="w-16 shrink-0 text-slate-500">保活端点</span>
+              <input
+                value={renewUrl}
+                onChange={(e) => setRenewUrl(e.target.value)}
+                placeholder="https://www.doubao.com/info/v2/（默认，探活巡检用；KeepAlive 不依赖此项）"
+                className="input flex-1 font-mono text-xs"
+              />
+              <button onClick={() => void saveRenewUrl()} className="btn-outline shrink-0">
+                <Save size={14} /> 保存
+              </button>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="w-16 shrink-0 text-slate-500">额度接口</span>
+              <input
+                value={quotaUrl}
+                onChange={(e) => setQuotaUrl(e.target.value)}
+                placeholder="https://www.doubao.com/alice/commerce/sale/subscription/quota/summary/（默认）"
+                className="input flex-1 font-mono text-xs"
+              />
+              <button onClick={() => void saveQuotaUrl()} className="btn-outline shrink-0">
+                <Save size={14} /> 保存
+              </button>
+            </div>
+            <p>
+              会员额度接口已按代理抓包实测固化（<code className="rounded bg-slate-100 px-1 dark:bg-zinc-800">/alice/commerce/sale/subscription/quota/summary/</code>），
+              默认即可用。豆包若更新接口，可在此修改。之后即可在「账号管理」中对已录入会话凭证的账号点击额度按钮查询
+              （会员等级 / 到期时间 / 剩余额度条）。
+            </p>
+          </div>
+        </section>
+
+        {/* 右列：任务配置（会话保活 + 额度巡检 + 每日签到） */}
+        <section className="card p-4">
+          <div className="mb-3 flex items-center gap-2">
+            <ListChecks size={16} className="text-emerald-500" />
+            <h2 className="font-medium">任务配置</h2>
+          </div>
+
+          <h3 className="mb-1 font-medium">会话保活（每日续期）</h3>
+          <div className="space-y-3 text-xs text-slate-500">
+            <p>
+              续期原理：字节 passport 为 <b>sid_guard 30 天滑动续期</b>。实测豆包桌面客户端 cookie 为客户端级加密
+              （外部无法离线续写），因此<b>主路径为每日保活</b>——注册定时任务后自动「启动豆包 8 秒 → 优雅关闭」，
+              由客户端自己联网刷新会话；运行中则自动跳过。此外可对池内<b>明文 sessionid 凭证</b>（代理抓包自动写入或手动录入，账号管理 → 编辑 → 会话凭证可查看）做探活巡检。
+            </p>
+
+            {/* 定时任务 */}
+            <div className={`flex flex-wrap items-center gap-2 ${platform !== 'windows' ? 'hidden' : ''}`}>
+              <span className="shrink-0 text-slate-500">每日任务</span>
+              <input
+                value={taskTime}
+                onChange={(e) => setTaskTime(e.target.value)}
+                placeholder="HH:MM"
+                className="input w-24 text-xs"
+              />
+              <button onClick={() => void registerTask()} className="btn-outline shrink-0">
+                <Timer size={14} /> 注册
+              </button>
+              {taskState === 'registered' && (
+                <>
+                  <Badge tone="green">已注册 {taskTimeShown}</Badge>
+                  <button onClick={() => void unregisterTask()} className="btn-ghost text-rose-500">
+                    注销
+                  </button>
+                </>
               )}
-              {summary.accounts && summary.accounts.length > 0 && (
-                <div className="max-h-40 space-y-0.5 overflow-auto font-mono text-xs text-slate-500 dark:text-zinc-400">
-                  {summary.accounts.map((a) => (
-                    <div key={a.user_id}>
-                      {a.user_id}: {a.status}
-                      {a.detail ? `（${a.detail}）` : ''}
-                      {a.renewed ? ' · 已续期' : ''}
-                    </div>
-                  ))}
-                </div>
-              )}
-              {summary.logs && summary.logs.length > 0 && (
-                <div className="mt-1 max-h-24 space-y-0.5 overflow-auto text-xs text-slate-400">
-                  {summary.logs.map((l, i) => (
-                    <div key={i}>{l}</div>
-                  ))}
-                </div>
+              {taskState === 'not_registered' && <Badge tone="slate">未注册</Badge>}
+              {taskState === 'error' && (
+                <>
+                  <Badge tone="amber">状态未知</Badge>
+                  <button onClick={() => void refreshTaskStatus()} className="btn-ghost">
+                    重试
+                  </button>
+                </>
               )}
             </div>
-          )}
-        </div>
-      </div>
 
-      {/* 快照设置（C3/C4） */}
-      <div className="mt-4 card p-4">
-        <div className="mb-3 flex items-center gap-2">
-          <Database size={16} className="text-sky-500" />
-          <span className="text-sm font-medium">快照设置</span>
-        </div>
-
-        <div className="space-y-3 text-xs text-slate-500">
-          <p>
-            快照自带<b>版本元数据</b>（schemaVersion + 豆包内核版本），恢复前自动校验完整性（leveldb 结构），
-            豆包升级后若旧快照不兼容会中止并提示重新保存；在「账号管理」悬停快照列可查看版本信息。
-          </p>
-          <label className="flex cursor-pointer items-start gap-2.5">
-            <input
-              type="checkbox"
-              checked={includeIdb}
-              onChange={(e) => void toggleIncludeIdb(e.target.checked)}
-              className="mt-0.5 h-4 w-4 shrink-0 accent-sky-500"
-            />
-            <span>
-              <span className="font-medium text-slate-600 dark:text-zinc-200">快照纳入 IndexedDB（对话历史等完整状态）</span>
-              <span className="mt-0.5 block leading-relaxed">
-                默认排除以控制体积。开启后，保存/切换会把 Default/IndexedDB 一并纳入快照，
-                对话历史等完整状态随账号迁移；代价是快照体积明显增大（可达数百 MB），保存/切换耗时也会变长。
-                已有快照需重新「保存当前登录态」后才会纳入。
+            {/* 应用内每日调度开关（issue #147）：关闭后不再每日拉起客户端；无账号/客户端缺失时自动跳过 */}
+            <label className="flex cursor-pointer items-start gap-2.5">
+              <input
+                type="checkbox"
+                checked={keepaliveEnabled}
+                onChange={(e) => void toggleKeepalive(e.target.checked)}
+                className="mt-0.5 h-4 w-4 shrink-0 accent-emerald-500"
+              />
+              <span>
+                <span className="font-medium text-slate-600 dark:text-zinc-200">应用内每日调度（每日 09:20 启动豆包续期）</span>
+                <span className="mt-0.5 block leading-relaxed">
+                  {`关闭后应用内调度器不再执行会话每日续期（不再拉起客户端）${platform === 'windows' ? '；与上方「每日任务」（Windows 计划任务）相互独立' : ''}。无豆包账号或未找到豆包客户端时自动跳过，不记失败、不推送通知。`}
+                </span>
               </span>
-            </span>
-          </label>
-        </div>
-      </div>
+            </label>
 
-      {/* 会员额度 */}
-      <div className="mt-4 card p-4">
-        <div className="mb-3 flex items-center gap-2">
-          <Coins size={16} className="text-amber-500" />
-          <span className="text-sm font-medium">会员额度</span>
-        </div>
+            {/* 手动巡检 */}
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="shrink-0 text-slate-500">手动巡检</span>
+              <button onClick={() => void runRenew(false)} disabled={running} className="btn-outline shrink-0">
+                <ShieldCheck size={14} /> {running ? '巡检中…' : '探活巡检'}
+              </button>
+              <button onClick={() => void runRenew(true)} disabled={running} className="btn-outline shrink-0">
+                <RefreshCw size={14} /> Cookie 诊断
+              </button>
+              {platform === 'windows' && <span className="text-slate-400">每日保活任务见上方「每日任务」</span>}
+            </div>
 
-        <div className="space-y-3 text-xs text-slate-500">
-          <p>
-            会员额度接口已按代理抓包实测固化（<code className="rounded bg-slate-100 px-1 dark:bg-zinc-800">/alice/commerce/sale/subscription/quota/summary/</code>），
-            默认即可用。豆包若更新接口，可在此修改。之后即可在「账号管理」中对已录入会话凭证的账号点击额度按钮查询
-            （会员等级 / 到期时间 / 剩余额度条）。
-          </p>
-
-          <div className="flex items-center gap-2">
-            <span className="shrink-0 text-slate-500">额度接口</span>
-            <input
-              value={quotaUrl}
-              onChange={(e) => setQuotaUrl(e.target.value)}
-              placeholder="https://www.doubao.com/alice/commerce/sale/subscription/quota/summary/（默认）"
-              className="input flex-1 font-mono text-xs"
-            />
-            <button onClick={() => void saveQuotaUrl()} className="btn-outline shrink-0">
-              <Save size={14} /> 保存
-            </button>
+            {/* 巡检结果 */}
+            {summary && (
+              <div className="rounded-lg border border-slate-200 p-3 dark:border-zinc-700">
+                <div className="mb-1 text-xs font-medium text-slate-600 dark:text-zinc-300">
+                  {summary.finished_at} · {summary.mode === 'full' ? `巡检（${summary.renew_url}）` : '仅同步'}
+                  {summary.sync ? ` · Cookie 同步 ${summary.sync.synced} 个` : ''}
+                </div>
+                {summary.renew && (
+                  <div className="mb-1 text-xs text-slate-500">
+                    有效 {summary.renew.ok} · 过期 {summary.renew.expired} · 异常 {summary.renew.error} · 跳过 {summary.renew.skipped}
+                  </div>
+                )}
+                {summary.accounts && summary.accounts.length > 0 && (
+                  <div className="max-h-40 space-y-0.5 overflow-auto font-mono text-xs text-slate-500 dark:text-zinc-400">
+                    {summary.accounts.map((a) => (
+                      <div key={a.user_id}>
+                        {a.user_id}: {RENEW_STATUS_LABEL[a.status] ?? a.status}
+                        {a.detail ? `（${a.detail}）` : ''}
+                        {a.renewed ? ' · 已续期' : ''}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {summary.logs && summary.logs.length > 0 && (
+                  <div className="mt-1 max-h-24 space-y-0.5 overflow-auto text-xs text-slate-400">
+                    {summary.logs.map((l, i) => (
+                      <div key={i}>{l}</div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
-          {/* 额度数据同步（doubao-sync 调度任务；审查修复：恢复被误删的配置入口——
-              后端 scheduler 仍注册并消费 doubao_sync_mode/hours/hhmm，UI 缺失则
-              存量用户自定义配置不可见、新用户无法关闭默认每 2h 的远端同步） */}
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="shrink-0 text-slate-500">数据同步</span>
-            <select
-              value={syncMode}
-              onChange={(e) => void changeSyncMode(e.target.value)}
-              className="input w-40 text-xs"
-            >
-              <option value="every_hours">按间隔同步</option>
-              <option value="hourly">每小时同步</option>
-              {/* 每日档必须发 `daily`（后端 credits_sync_mode 合法集
-                  off/hourly/daily/every_hours/every_days）：曾误发 `daily_at`，
-                  落入未知值兜底被当成 every_hours 调度、时刻被忽略 */}
-              <option value="daily">每日定时同步</option>
-              <option value="off">关闭同步</option>
-              {/* 存量旧值兼容显示（对齐 BuddyAiSettings 五档；值可经配置文件直写
-                  落库）：无匹配 option 时 select 渲染空白，存量配置不可见 */}
-              {!['every_hours', 'hourly', 'daily', 'off'].includes(syncMode) && (
-                <option value={syncMode}>{`旧版档位：${syncMode}`}</option>
+          <h3 className="mb-1 mt-4 font-medium">会员额度巡检</h3>
+          <div className="space-y-3 text-xs text-slate-500">
+            {/* 每日额度巡检任务 */}
+            <div className={`flex flex-wrap items-center gap-2 ${platform !== 'windows' ? 'hidden' : ''}`}>
+              <span className="shrink-0 text-slate-500">每日巡检</span>
+              <input
+                value={quotaTaskTime}
+                onChange={(e) => setQuotaTaskTime(e.target.value)}
+                placeholder="HH:MM"
+                className="input w-24 text-xs"
+              />
+              <button onClick={() => void registerQuotaTask()} className="btn-outline shrink-0">
+                <Timer size={14} /> 注册
+              </button>
+              {quotaTaskState === 'registered' && (
+                <>
+                  <Badge tone="green">已注册 {quotaTaskTimeShown}</Badge>
+                  <button onClick={() => void unregisterQuotaTask()} className="btn-ghost text-rose-500">
+                    注销
+                  </button>
+                </>
               )}
-            </select>
-            {syncMode === 'every_hours' && (
-              <>
-                <span className="shrink-0 text-slate-500">间隔（小时）</span>
-                <input
-                  value={syncHours}
-                  onChange={(e) => setSyncHours(e.target.value)}
-                  onBlur={(e) => void changeSyncHours(e.target.value)}
-                  placeholder="1-24"
-                  className="input w-16 text-xs"
-                />
-              </>
-            )}
-            {syncMode === 'daily' && (
-              <>
-                <span className="shrink-0 text-slate-500">时刻</span>
-                <input
-                  value={syncHhmm}
-                  onChange={(e) => setSyncHhmm(e.target.value)}
-                  onBlur={(e) => void changeSyncHhmm(e.target.value)}
-                  placeholder="HH:MM"
-                  className="input w-20 text-xs"
-                />
-              </>
-            )}
-          </div>
+              {quotaTaskState === 'not_registered' && <Badge tone="slate">未注册</Badge>}
+              {quotaTaskState === 'error' && (
+                <>
+                  <Badge tone="amber">状态未知</Badge>
+                  <button onClick={() => void refreshQuotaTaskStatus()} className="btn-ghost">
+                    重试
+                  </button>
+                </>
+              )}
+            </div>
 
-          {/* 每日额度巡检任务（schtasks 仅 Windows；mac 隐藏） */}
-          <div className={`flex flex-wrap items-center gap-2 ${platform !== 'windows' ? 'hidden' : ''}`}>
-            <span className="shrink-0 text-slate-500">每日巡检</span>
-            <input
-              value={quotaTaskTime}
-              onChange={(e) => setQuotaTaskTime(e.target.value)}
-              placeholder="HH:MM"
-              className="input w-24 text-xs"
-            />
-            <button onClick={() => void registerQuotaTask()} className="btn-outline shrink-0">
-              <Timer size={14} /> 注册
-            </button>
-            {quotaTaskState === 'registered' && (
-              <>
-                <Badge tone="green">已注册 {quotaTaskTimeShown}</Badge>
-                <button onClick={() => void unregisterQuotaTask()} className="btn-ghost text-rose-500">
-                  注销
-                </button>
-              </>
-            )}
-            {quotaTaskState === 'not_registered' && <Badge tone="slate">未注册</Badge>}
-            {quotaTaskState === 'error' && (
-              <>
-                <Badge tone="amber">状态未知</Badge>
-                <button onClick={() => void refreshQuotaTaskStatus()} className="btn-ghost">
-                  重试
-                </button>
-              </>
-            )}
-          </div>
-
-          {/* 应用内每日巡检调度开关（issue #147） */}
-          <label className="flex cursor-pointer items-start gap-2.5">
-            <input
-              type="checkbox"
-              checked={quotaEnabled}
-              onChange={(e) => void toggleQuotaEnabled(e.target.checked)}
-              className="mt-0.5 h-4 w-4 shrink-0 accent-amber-500"
-            />
-            <span>
-              <span className="font-medium text-slate-600 dark:text-zinc-200">应用内每日巡检调度（每日 09:30）</span>
-              <span className="mt-0.5 block leading-relaxed">
-                {/* macOS 兼容：「每日巡检」schtasks 卡仅 Windows 渲染，同上 */}
-                {`关闭后应用内调度器不再定时批量巡检额度${platform === 'windows' ? '；与上方「每日巡检」（Windows 计划任务）相互独立' : ''}。无豆包账号时自动跳过。`}
-              </span>
-            </span>
-          </label>
-
-          <p>
-            注册后每日定时批量查询池内全部有凭证账号的会员额度：自动回写缓存与历史（概述页趋势图/健康度卡的数据源），
-            额度用完的账号会在应用内提醒。
-          </p>
-        </div>
-      </div>
-
-      {/* 每日签到 */}
-      <div className="mt-4 card p-4">
-        <div className="mb-3 flex items-center gap-2">
-          <CalendarCheck size={16} className="text-rose-500" />
-          <span className="text-sm font-medium">每日签到</span>
-        </div>
-
-        <div className="space-y-3 text-xs text-slate-500">
-          <p>
-            签到端点已按抓包固化（<code className="rounded bg-slate-100 px-1 dark:bg-zinc-800">/alice/ug/campaign/landing/checkin</code>）。
-            注册后每日定时对池内全部账号签到领额度，结果按日落库（概述页签到结果与额度看板的数据源）；
-            当日已签的账号自动跳过（幂等）；未签成功的账号次日自动补签，同日也可在账号页再次手动签到，多次结果按最终状态合并。
-          </p>
-
-          {/* 每日签到任务（schtasks 仅 Windows；mac 隐藏，签到由应用内调度 + 手动签到覆盖） */}
-          <div className={`flex flex-wrap items-center gap-2 ${platform !== 'windows' ? 'hidden' : ''}`}>
-            <span className="shrink-0 text-slate-500">每日任务</span>
-            <input
-              value={checkinTaskTime}
-              onChange={(e) => {
-                checkinTimeDirtyRef.current = true; // 用户编辑中：refresh 不再按注册时刻打回
-                setCheckinTaskTime(e.target.value);
-              }}
-              ref={checkinTaskTimeInputRef}
-              placeholder="HH:MM"
-              className="input w-24 text-xs"
-            />
-            <button onClick={() => void registerCheckinTask()} className="btn-outline shrink-0">
-              <Timer size={14} /> 注册
-            </button>
-            {checkinTaskState === 'registered' && (
-              <>
-                <Badge tone="green">已注册 {checkinTaskTimeShown}</Badge>
-                <button onClick={() => void unregisterCheckinTask()} className="btn-ghost text-rose-500">
-                  注销
-                </button>
-              </>
-            )}
-            {checkinTaskState === 'not_registered' && <Badge tone="slate">未注册</Badge>}
-            {checkinTaskState === 'error' && (
-              <>
-                <Badge tone="amber">状态未知</Badge>
-                <button onClick={() => void refreshCheckinTaskStatus()} className="btn-ghost">
-                  重试
-                </button>
-              </>
-            )}
-          </div>
-
-          {/* 应用内每日签到调度开关（审查修复：label 不得嵌套——外层 label 包内层
-              输入时点击内层会连带触发外层 checkbox（HTML 激活行为冒泡），随机签到
-              会误切自动签到；两开关均即时落库，一次点击会静默改两个持久化设置） */}
-          <div className="flex flex-wrap items-center gap-2.5">
-            <label className="flex cursor-pointer items-center gap-2.5">
+            {/* 应用内每日巡检调度开关（issue #147） */}
+            <label className="flex cursor-pointer items-start gap-2.5">
               <input
                 type="checkbox"
-                checked={checkinEnabled}
-                onChange={(e) => void toggleCheckinEnabled(e.target.checked)}
-                className="h-4 w-4 shrink-0 accent-rose-500"
+                checked={quotaEnabled}
+                onChange={(e) => void toggleQuotaEnabled(e.target.checked)}
+                className="mt-0.5 h-4 w-4 shrink-0 accent-amber-500"
               />
-              <span className="font-medium text-slate-600 dark:text-zinc-200">应用内每日签到调度（每日</span>
+              <span>
+                <span className="font-medium text-slate-600 dark:text-zinc-200">应用内每日巡检调度（每日 09:30）</span>
+                <span className="mt-0.5 block leading-relaxed">
+                  关闭后应用内调度器不再定时批量巡检额度；与上方「每日巡检」（Windows 计划任务）相互独立。
+                  无豆包账号时自动跳过。
+                </span>
+              </span>
             </label>
-            <input
-              type="time"
-              value={checkinHhmmDraft}
-              onChange={(e) => saveCheckinHhmm(e.target.value)}
-              onBlur={commitCheckinHhmm}
-              disabled={checkinRandom || !checkinEnabled}
-              className="input h-7 !w-28 text-xs"
-              aria-label="应用内签到调度时刻"
-              title={
-                checkinRandom
-                  ? '随机签到开启期间固定时刻不生效'
-                  : !checkinEnabled
-                    ? '每日定时签到已关闭，启用后可配置触发时刻'
-                    : undefined
-              }
-            />
-            <span className="font-medium text-slate-600 dark:text-zinc-200">）</span>
-            <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs">
+
+            <p>
+              注册后每日定时批量查询池内全部有凭证账号的会员额度：自动回写缓存与历史（概述页趋势图/健康度卡的数据源），
+              额度用完的账号会在应用内提醒。
+            </p>
+          </div>
+
+          <h3 className="mb-1 mt-4 font-medium">每日签到</h3>
+          <div className="space-y-3 text-xs text-slate-500">
+            <p>
+              签到端点已按抓包固化（<code className="rounded bg-slate-100 px-1 dark:bg-zinc-800">/alice/ug/campaign/landing/checkin</code>）。
+              注册后每日定时对池内全部账号签到领额度，结果按日落库（概述页签到结果与额度看板的数据源）；
+              当日已签的账号自动跳过（幂等）；未签成功的账号次日自动补签，同日也可在「一键签到」页再次手动签到，多次结果按最终状态合并。
+            </p>
+
+            {/* 每日签到任务 */}
+            <div className={`flex flex-wrap items-center gap-2 ${platform !== 'windows' ? 'hidden' : ''}`}>
+              <span className="shrink-0 text-slate-500">每日任务</span>
+              <input
+                ref={checkinTaskTimeInputRef}
+                value={checkinTaskTime}
+                onChange={(e) => {
+                  setCheckinTaskTime(e.target.value);
+                  checkinTimeDirtyRef.current = true; // 编辑中：refresh 回填暂不打回
+                }}
+                placeholder="HH:MM"
+                className="input w-24 text-xs"
+              />
+              <button onClick={() => void registerCheckinTask()} className="btn-outline shrink-0">
+                <Timer size={14} /> 注册
+              </button>
+              {checkinTaskState === 'registered' && (
+                <>
+                  <Badge tone="green">已注册 {checkinTaskTimeShown}</Badge>
+                  <button onClick={() => void unregisterCheckinTask()} className="btn-ghost text-rose-500">
+                    注销
+                  </button>
+                </>
+              )}
+              {checkinTaskState === 'not_registered' && <Badge tone="slate">未注册</Badge>}
+              {checkinTaskState === 'error' && (
+                <>
+                  <Badge tone="amber">状态未知</Badge>
+                  <button onClick={() => void refreshCheckinTaskStatus()} className="btn-ghost">
+                    重试
+                  </button>
+                </>
+              )}
+            </div>
+
+            {/* 应用内每日签到调度开关 */}
+            {/* 审查修复：label 不得嵌套——外层 label 包内层 label 时点击内层会
+                连带触发外层 checkbox（HTML 激活行为冒泡），随机签到会误切自动签到；
+                本页两个开关均为即时落库，一次点击会静默改两个持久化设置 */}
+            <div className="flex flex-wrap items-center gap-2.5">
+              <label className="flex cursor-pointer items-center gap-2.5">
+                <input
+                  type="checkbox"
+                  checked={checkinEnabled}
+                  onChange={(e) => void toggleCheckinEnabled(e.target.checked)}
+                  className="h-4 w-4 shrink-0 accent-rose-500"
+                />
+                <span className="font-medium text-slate-600 dark:text-zinc-200">
+                  应用内每日签到调度（每日 {settings?.doubao_checkin_hhmm || '09:15'}）
+                </span>
+              </label>
+              {/* 可编辑签到时刻（单源 doubao_checkin_hhmm）：纯应用内调度用户修改时刻的入口；交互对齐 syncHhmm（onChange 暂存、失焦校验保存） */}
+              <input
+                value={checkinHhmm}
+                onChange={(e) => setCheckinHhmm(e.target.value)}
+                onBlur={(e) => void changeCheckinHhmm(e.target.value)}
+                disabled={checkinRandom || !checkinEnabled}
+                title={
+                  checkinRandom
+                    ? '已启用随机签到，签到时刻由系统随机规划'
+                    : !checkinEnabled
+                      ? '签到已停用，启用后可编辑'
+                      : undefined
+                }
+                aria-label="豆包签到时刻"
+                placeholder="HH:MM"
+                className="input w-20 text-xs"
+              />
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs">
+                <input
+                  type="checkbox"
+                  checked={checkinRandom}
+                  onChange={(e) => void changeCheckinRandom(e.target.checked)}
+                  className="h-4 w-4 accent-rose-500"
+                />
+                随机签到
+              </label>
+            </div>
+            <span className="mt-0.5 block leading-relaxed">
+              {checkinRandom
+                ? '随机签到开启：每天为每个账号规划随机签到时刻（白天为主，账号 ≥5 固定 1 个晚间），固定时刻不生效；与上方「每日任务」（Windows 计划任务）相互独立。'
+                : '关闭后应用内调度器不再执行每日自动签到；与上方「每日任务」（Windows 计划任务）相互独立。无豆包账号时自动跳过，不记失败、不推送通知。'}
+            </span>
+
+            {/* probe 自动保活开关（方案 A） */}
+            <label className="flex cursor-pointer items-start gap-2.5">
               <input
                 type="checkbox"
-                checked={checkinRandom}
-                onChange={(e) => void changeCheckinRandom(e.target.checked)}
-                className="h-4 w-4 accent-rose-500"
+                checked={probeAutoKeepalive}
+                onChange={(e) => void toggleProbeAutoKeepalive(e.target.checked)}
+                className="mt-0.5 h-4 w-4 shrink-0 accent-rose-500"
               />
-              随机签到
+              <span>
+                <span className="font-medium text-slate-600 dark:text-zinc-200">
+                  签到前自动抓包对齐（probe 自动保活）
+                </span>
+                <span className="mt-0.5 block leading-relaxed">
+                  开启后：签到时若抓包参数缺失/过期，自动启动代理（未运行时）→ 以账号打开豆包注入代理 →
+                  等客户端自动抓包入库（每账号约 30-60 秒）→ 继续签到。注意：豆包客户端会被短暂切换账号，
+                  结束停留在最后处理的账号；代理由保活启动的会在结束后自动停止还原。
+                </span>
+              </span>
             </label>
-          </div>
-          <span className="mt-0.5 block text-xs leading-relaxed text-slate-500">
-            {checkinRandom
-              ? `随机签到开启：每天为每个账号规划随机签到时刻（白天为主，账号 ≥5 固定 1 个晚间），固定时刻不生效。${platform === 'windows' ? '与上方「每日任务」（Windows 计划任务）相互独立。' : ''}`
-              : `按右侧固定时刻自动签到${platform === 'windows' ? '；与上方「每日任务」（Windows 计划任务）相互独立' : ''}（总开关关闭时不执行）。`}
-            无豆包账号时自动跳过，不记失败、不推送通知。
-          </span>
 
-          {/* probe 自动保活开关（main 2026-11-06，方案 A） */}
-          <label className="flex cursor-pointer items-start gap-2.5">
-            <input
-              type="checkbox"
-              checked={probeAutoKeepalive}
-              onChange={(e) => void toggleProbeAutoKeepalive(e.target.checked)}
-              className="mt-0.5 h-4 w-4 shrink-0 accent-rose-500"
-            />
-            <span>
-              <span className="font-medium text-slate-600 dark:text-zinc-200">
-                签到前自动抓包对齐（probe 自动保活）
-              </span>
-              <span className="mt-0.5 block leading-relaxed">
-                开启后：签到时若抓包参数缺失/过期，自动启动代理（未运行时）→ 以账号打开豆包注入代理 →
-                等客户端自动抓包入库（每账号约 30-60 秒）→ 继续签到。注意：豆包客户端会被短暂切换账号，
-                结束停留在最后处理的账号；代理由保活启动的会在结束后自动停止还原。
-              </span>
-            </span>
-          </label>
+            {/* probe 保活等待窗口（审查修复 #3）：单账号等待抓包秒数可调 */}
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="shrink-0 text-slate-500">单账号等待抓包</span>
+              <input
+                value={probeKeepaliveWaitSecs}
+                onChange={(e) => setProbeKeepaliveWaitSecs(e.target.value)}
+                onBlur={(e) => void changeProbeKeepaliveWaitSecs(e.target.value)}
+                placeholder="75"
+                className="input w-20 text-xs"
+              />
+              <span className="text-slate-400">秒（1-600；留空 = 默认 75，手动点签到较慢时可调大）</span>
+            </div>
 
-          {/* probe 保活等待窗口（审查修复 #3，main 3.9.4）：单账号等待抓包秒数可调 */}
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="shrink-0 text-slate-500">单账号等待抓包</span>
-            <input
-              value={probeKeepaliveWaitSecs}
-              onChange={(e) => setProbeKeepaliveWaitSecs(e.target.value)}
-              onBlur={(e) => void changeProbeKeepaliveWaitSecs(e.target.value)}
-              placeholder="75"
-              className="input w-20 text-xs"
-            />
-            <span className="text-slate-400">秒（1-600；留空 = 默认 75，手动点签到较慢时可调大）</span>
+            {/* 手动签到 */}
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="shrink-0 text-slate-500">手动签到</span>
+              <button onClick={() => void runCheckinNow()} disabled={checkinRunning} className="btn-outline shrink-0">
+                <CalendarCheck size={14} /> {checkinRunning ? '签到中…' : '立即签到全部'}
+              </button>
+              <span className="text-slate-400">逐账号签到见「一键签到」页</span>
+            </div>
           </div>
 
-          {/* 手动签到 */}
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="shrink-0 text-slate-500">手动签到</span>
-            <button onClick={() => void runCheckinNow()} disabled={checkinRunning} className="btn-outline shrink-0">
-              <CalendarCheck size={14} /> {checkinRunning ? '签到中…' : '立即签到全部'}
-            </button>
-            <span className="text-slate-400">单账号签到见「账号管理」各行签到按钮</span>
+          {/* 额度数据同步（对齐 Trae「积分数据同步」交互）：置于任务配置底部 */}
+          <div className="mt-4 border-t border-slate-100 pt-3 dark:border-zinc-800">
+          <h3 className="mb-1 font-medium">额度数据同步</h3>
+          <div className="space-y-3 text-xs text-slate-500">
+            <p>
+              应用运行期间按所选模式自动拉取账号额度与累计额度（含额度窗口、会员等级、总额度）并回写本地账号池；
+              账号管理 / 额度看板等页面只读本地数据，不再每次打开都请求远端。无账号时静默跳过。
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="shrink-0 text-slate-500">同步模式</span>
+              <select value={syncMode} onChange={(e) => void changeSyncMode(e.target.value)} className="input w-32 text-xs">
+                <option value="off">关闭</option>
+                <option value="hourly">每小时</option>
+                <option value="every_hours">每N小时</option>
+                <option value="daily">每天 HH:MM</option>
+              </select>
+              {syncMode === 'every_hours' && (
+                <>
+                  <input
+                    value={syncHours}
+                    onChange={(e) => setSyncHours(e.target.value)}
+                    onBlur={(e) => void changeSyncHours(e.target.value)}
+                    inputMode="numeric"
+                    className="input w-16 text-xs"
+                  />
+                  <span>小时（1-24）；距上次成功同步满 N 小时自动执行一次</span>
+                </>
+              )}
+              {syncMode === 'daily' && (
+                <>
+                  <input
+                    value={syncHhmm}
+                    onChange={(e) => setSyncHhmm(e.target.value)}
+                    onBlur={(e) => void changeSyncHhmm(e.target.value)}
+                    placeholder="HH:MM"
+                    className="input w-20 text-xs"
+                  />
+                  <span>每日该时刻执行一次</span>
+                </>
+              )}
+            </div>
+            <p className="text-slate-400">
+              修改后立即生效（保存即写库）；手动单账号查询仍可在账号管理行内「查询额度」触发。
+            </p>
           </div>
-        </div>
+          </div>
+        </section>
       </div>
     </div>
   );

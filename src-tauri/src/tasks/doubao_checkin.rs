@@ -97,11 +97,17 @@ fn cookie_of(
     // 2026-11-25 对齐 DoubaoWork-Daily session_cookie_shape 启发：sessionid_ss 是
     // sessionid 的安全副本（通常同值），同属会话凭证——probe 设备 Cookie 可能携带
     // 其他账号的 sessionid_ss（跨账号抓包残留），写入会污染本账号会话，统一拦截
+    // 2026-12 审查补齐：sid_tt/uid_tt 与 sessionid_ss 同类（doubao_session
+    // TARGET_COOKIES 归为会话 Cookie、chats build_cookie 会写 sid_tt），全局兜底
+    // probe 的跨账号残留同样会污染本账号会话，一并拦截
     for (k, v) in device_cookies {
         if k.is_empty() || v.is_empty() {
             continue;
         }
-        if matches!(k.as_str(), "sessionid" | "sessionid_ss" | "sid_guard" | "msToken") {
+        if matches!(
+            k.as_str(),
+            "sessionid" | "sessionid_ss" | "sid_guard" | "sid_tt" | "uid_tt" | "msToken"
+        ) {
             continue;
         }
         cookie.push_str(&format!("; {k}={v}"));
@@ -291,9 +297,20 @@ fn post_json(
 
 /// 解析 detail 响应 → 签到状态 + 总额度（progress.total_amount）。
 /// tasks[] 无 daily_signin 项时按未签处理（checked_in_today=false）。
+/// detail_malformed（2026-12 审查）：data 信封缺失/非对象、或 data 是对象但 tasks
+/// 键缺失/非数组——响应形态已变（维护态空载荷/上游 tasks 挪位改名），状态不可判定。
+/// run_one 据此走 fail 重试链（skip 会把维护态空载荷固化成当日 skip，当日再也签不上）；
+/// 仅「tasks 数组存在但无 daily_signin 项」才判未投放（has_signin_task=false）。
 pub fn parse_detail(body: &Value) -> Value {
     let data = body.get("data");
-    let total_amount = data
+    // ① 信封级：data 缺失或非对象 → 形态损坏（维护态空载荷/信封结构变化）
+    let data_obj = data.filter(|d| d.is_object());
+    let malformed_envelope = data_obj.is_none();
+    // ② tasks 键级：data 是对象但 tasks 缺失/非数组 → 同样形态损坏（tasks 挪位/改名）
+    let tasks = data_obj.and_then(|d| d.get("tasks")).and_then(Value::as_array);
+    let malformed_tasks = !malformed_envelope && tasks.is_none();
+    let detail_malformed = malformed_envelope || malformed_tasks;
+    let total_amount = data_obj
         .and_then(|d| d.get("progress"))
         .and_then(|p| p.get("total_amount"))
         .and_then(Value::as_i64);
@@ -304,7 +321,7 @@ pub fn parse_detail(body: &Value) -> Value {
     let mut has_signin_task = false;
     // 修复⑥：task_status（magpie 口径 2=可领取，1=未满足条件/未投放）——提交前门槛判定用
     let mut task_status: Option<i64> = None;
-    if let Some(tasks) = data.and_then(|d| d.get("tasks")).and_then(Value::as_array) {
+    if let Some(tasks) = tasks {
         for t in tasks {
             if t.get("task_kind").and_then(Value::as_str) != Some("daily_signin") {
                 continue;
@@ -333,6 +350,7 @@ pub fn parse_detail(body: &Value) -> Value {
         "checked_in_today": checked_in_today,
         "has_signin_task": has_signin_task,
         "task_status": task_status,
+        "detail_malformed": detail_malformed,
         "continuous_days": continuous_days,
         "last_checkin_date": last_checkin_date,
         "reward_amount": reward_amount,
@@ -431,17 +449,10 @@ fn parse_claim_outcome(body: &Value) -> (bool, bool, bool, String) {
     {
         return (false, true, false, String::new());
     }
-    // 旧兜底恢复（防回执形态变化误判 fail 触发重提）：checkin_date 有值且
-    // checked_in=false → 当日实际已签（detail 未反映或并发窗口），归 already
-    //（口径对齐历史逻辑 `idempotent || (!checked && date.is_some())` 的后半支）
-    if data
-        .and_then(|d| d.get("checkin_date"))
-        .and_then(Value::as_str)
-        .is_some()
-    {
-        return (false, true, false, String::new());
-    }
     // 业务层拒绝：biz_error.code（3=确认中/其余=明确拒绝）
+    // 2026-12 审查 P3-9：判定顺序前置——此前 checkin_date 兜底排在 biz_error 之前，
+    // 上游拒绝回执若恰好携带 checkin_date 字段（形态变化/历史残留）会被误判 already
+    // 且不落 claim_rejected 标记 → 当日重复提交（提交类拒绝必须先判）
     let biz = data.and_then(|d| d.get("biz_error"));
     if let Some(b) = biz.filter(|b| !b.is_null()) {
         let bcode = b.get("code").and_then(Value::as_i64).unwrap_or(-1);
@@ -454,6 +465,16 @@ fn parse_claim_outcome(body: &Value) -> (bool, bool, bool, String) {
             return (false, false, true, if bmsg.is_empty() { "领取结果确认中，请稍后复查".into() } else { bmsg });
         }
         return (false, false, false, format!("biz_error code={bcode}：{bmsg}"));
+    }
+    // 旧兜底恢复（防回执形态变化误判 fail 触发重提）：checkin_date 有值且
+    // checked_in=false → 当日实际已签（detail 未反映或并发窗口），归 already
+    //（口径对齐历史逻辑 `idempotent || (!checked && date.is_some())` 的后半支）
+    if data
+        .and_then(|d| d.get("checkin_date"))
+        .and_then(Value::as_str)
+        .is_some()
+    {
+        return (false, true, false, String::new());
     }
     // 无 checked_in 也无 biz_error → 未知形态，按失败处理
     (false, false, false, "签到未生效（checked_in=false 且无 biz_error）".into())
@@ -607,9 +628,26 @@ pub fn run_one(
             if is_risk_stop_signal(&e) {
                 o["risk_stop"] = json!(true);
             }
+            // 2026-12 审查 P2-3：登录态失效 → 池回写置 expired=true（前端显示「需重登」）
+            if is_session_expired_signal(&e) {
+                o["session_expired"] = json!(true);
+            }
             return o;
         }
     };
+    // ②′ detail 形态损坏门槛（2026-12 审查）：data 信封缺失/非对象、或 tasks 键缺失/
+    // 非数组（维护态空载荷/上游 tasks 挪位改名）——状态不可判定，按 fail 进重试链。
+    // 不能折叠成 has_signin_task=false 走 skip：skip 不进重试链，维护态空载荷会被
+    // 固化成当日 skip，维护结束后当日再也签不上（fail 冷却重跑后形态恢复即正常签）
+    if detail.get("detail_malformed").and_then(Value::as_bool).unwrap_or(false) {
+        return fail(
+            "detail 响应形态异常（data 信封或 tasks 列表缺失/非对象/非数组）——\
+             服务端可能在维护或接口结构已变化，稍后重试；若客户端能手动签到，\
+             请开启代理后在豆包客户端点一次（日志会捕获并按日落库）"
+                .to_string(),
+            Some(&detail),
+        );
+    }
     let checked_in_today = detail
         .get("checked_in_today")
         .and_then(Value::as_bool)
@@ -626,6 +664,23 @@ pub fn run_one(
             "message": "今日已签到",
             "day": day,
         });
+    }
+
+    // ③′ has_signin_task 门槛（2026-12 审查 P2-4）：detail 有 tasks 数组但无
+    // daily_signin 任务项 = 未加入当前签到活动（活动组不匹配/无资格），detail 阶段
+    // 即可确定性判定——此前漏判致未投放账号 task_status=None 走旧 claim 端点发出写
+    // 请求被拒，每天固定烧 1 次写请求 + 1 次提交计数，与「不做高频无效写请求」红线
+    // 自相矛盾（对齐 ④ task_status 门槛的 skip 口径）。
+    // 「tasks 数组存在但无 daily_signin 项」才判未投放；信封/tasks 缺失属形态损坏，
+    // 已在 ②′ 按 fail 进重试链（不得折叠成本门槛的 skip，否则上游 tasks 挪位/改名
+    // 会让全员当日固化 skip）。True→流程正常，此门槛仅拦显式 false
+    if detail.get("has_signin_task") == Some(&Value::Bool(false)) {
+        return skip(
+            "该账号未加入当前签到活动（detail 无 daily_signin 任务项）——\
+             若客户端能手动签到，请开启代理后在豆包客户端点一次（日志会捕获并按日落库）"
+                .to_string(),
+            Some(&detail),
+        );
     }
 
     // ④ task_status 门槛（2026-11-21 活动改版双口径）：旧逻辑「非 2 即 skip」把 v3
@@ -797,6 +852,11 @@ pub fn run_one(
                 Some(&detail),
             );
             o["claim_rejected"] = json!(true);
+            // 2026-12 三轮审查 P3：biz_error 形态的登录失效（parse_claim_outcome 返回
+            // 消息含 "biz_error code=710012001"）同样落会话失效标记 → 池回写置 expired
+            if is_session_expired_signal(&bmsg) {
+                o["session_expired"] = json!(true);
+            }
             o
         }
         Err(e) => {
@@ -858,6 +918,10 @@ pub fn run_one(
                         if is_risk_stop_signal(&e) {
                             o["risk_stop"] = json!(true);
                         }
+                        // 2026-12 审查 P2-3：登录态失效 → 池回写置 expired=true
+                        if is_session_expired_signal(&e) {
+                            o["session_expired"] = json!(true);
+                        }
                         return o;
                     }
                     Err(re_err) => {
@@ -874,6 +938,10 @@ pub fn run_one(
                         o["claim_rejected"] = json!(true);
                         if is_risk_stop_signal(&e) || is_risk_stop_signal(&re_err) {
                             o["risk_stop"] = json!(true);
+                        }
+                        // 2026-12 审查 P2-3：登录态失效 → 池回写置 expired=true
+                        if is_session_expired_signal(&e) || is_session_expired_signal(&re_err) {
+                            o["session_expired"] = json!(true);
                         }
                         return o;
                     }
@@ -955,6 +1023,33 @@ fn merge_checkin_updates_into_pool(
                 obj.insert("checkin_last_date".into(), Value::String(dt.clone()));
             }
             merged += 1;
+        }
+    }
+    merged
+}
+
+/// 会话失效标记（纯函数，两阶段短临界区调用）：将 710012001 登录失效的 uid 置
+/// expired=true（2026-12 审查 P2-3）。被删账号不复活、新入池账号不受影响；已标记的
+/// 重复置位不计数（避免无意义写盘）。pub(crate)：doubao_quota 批量巡检共用
+/// （2026-12 二轮审查去重，quota→checkin 依赖方向已有 detail_probe 先例）
+pub(crate) fn mark_accounts_expired(latest: &mut Value, expired_uids: &[String]) -> usize {
+    let mut merged = 0usize;
+    if expired_uids.is_empty() {
+        return merged;
+    }
+    if let Some(arr) = latest.get_mut("accounts").and_then(Value::as_array_mut) {
+        for uid in expired_uids {
+            let Some(acc) = arr
+                .iter_mut()
+                .find(|a| a.get("user_id").and_then(Value::as_str) == Some(uid.as_str()))
+            else {
+                continue;
+            };
+            let Some(obj) = acc.as_object_mut() else { continue };
+            if obj.get("expired").and_then(Value::as_bool) != Some(true) {
+                obj.insert("expired".into(), Value::Bool(true));
+                merged += 1;
+            }
         }
     }
     merged
@@ -1099,11 +1194,29 @@ fn persist_outcomes(state: &AppState, outcomes: &[Value], source: &str, skip_on_
             )
         })
         .collect();
-    if !updates.is_empty() {
+    // ②′ 会话失效回写（2026-12 审查 P2-3）：710012001 登录态失效的 outcome 置账号
+    // expired=true——此前只停手不改账号状态，前端 session_state 恒 unknown/ok，
+    // 用户看不到「需重登」标识
+    let expired_uids: Vec<String> = outcomes
+        .iter()
+        .filter(|o| {
+            o.get("session_expired")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        })
+        .filter_map(|o| {
+            o.get("uid")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        })
+        .collect();
+    if !outcomes.is_empty() {
         let _guard = state.doubao_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut latest: Value =
             serde_json::to_value(crate::commands::doubao::load_pool(state)).unwrap_or(json!({}));
-        let merged = merge_checkin_updates_into_pool(&mut latest, &updates);
+        let mut merged = merge_checkin_updates_into_pool(&mut latest, &updates);
+        merged += mark_accounts_expired(&mut latest, &expired_uids);
         if merged > 0 {
             match serde_json::from_value::<crate::commands::doubao::DoubaoAccountPool>(latest) {
                 Ok(file) => {
@@ -1187,6 +1300,15 @@ fn is_risk_stop_signal(err: &str) -> bool {
     err.starts_with("HTTP 429") || err.contains("code=710022004")
 }
 
+/// 登录态失效信号（710012001）：凭证过期/不属于当前登录账号——确定性失败，重试必然
+/// 复现。除当日停手外，run_one 据此在 outcome 落 session_expired 标记，persist_outcomes
+/// 池回写时置账号 expired=true（此前只停手不改账号状态，前端 session_state 恒
+/// unknown/ok，用户看不到「需重登」标识——审查 P2-3）。pub(crate)：doubao_quota
+/// 批量巡检共用（硬编码字符串判定已收敛到此，2026-12 二轮审查）
+pub(crate) fn is_session_expired_signal(err: &str) -> bool {
+    err.contains("code=710012001")
+}
+
 /// 零依赖 Fisher-Yates 洗牌（纳秒熵 + LCG，本仓无 rand crate）：批量提交顺序与
 /// 导入顺序解耦，打破「多账号同 IP 固定顺序连续签到」的可画像脚本指纹
 fn shuffle_targets<T>(targets: &mut [T]) {
@@ -1211,8 +1333,10 @@ fn shuffle_targets<T>(targets: &mut [T]) {
 /// 最小侵入；调度器侧无更自然挂载点——tick 粒度与 10 分钟延迟不匹配）。复查只读
 /// 不发 claim 写请求：
 /// - checked_in_today 翻 true → 补记 success（带 detail.reward_amount，看板 reward_total
-///   完整）；防护：当日已有 success/already 记录则跳过（落库保护逻辑——success 是
-///   最强事实但补记可能无 reward，不得降级覆盖既有带 reward 的成功记录）
+///   完整）。防护（2026-12 审查，record_day 合并语义放宽为「仅补 reward 空洞」）：
+///   当日已有带 reward 的 success/already → 无空洞可补不落库（此前无 reward 的补记
+///   会整行替换降级既有成功记录）；既有 success/already 但 reward 为空且本次 detail
+///   带 reward → 仅补空洞（保留原状态升级 reward）；fail/skip/无记录 → 正常补记升级
 /// - 未翻转 → 落「请打开豆包客户端点击签到领取」skip（确定性结局，不进重试链；
 ///   record_day 允许 skip 覆盖 pending 落的 fail、不回退 success）；当日不再提交由
 ///   pending 时已落的 claim_rejected 标记保证（与修复④第 1 项同一标记）
@@ -1282,20 +1406,57 @@ fn spawn_pending_recheck(
             );
             return;
         }
-        // 翻 true：补记 success。防护（落库保护逻辑）：当日已有 success/already
-        // （客户端代理捕获/重试轮已补记）则不覆盖——避免无 reward 的补记降级既有
-        // 成功记录；fail/skip/无记录才补记升级
+        // 翻 true：补记 success。防护（落库保护逻辑，record_day 合并语义放宽版）：
+        // - 当日已有 success/already 且 reward 已有值 → 无空洞可补，不落库（此前
+        //   无条件补记会让无 reward 的复查结果降级既有带 reward 的成功记录——
+        //   record_day 虽不回退 success，但 reward 字段会被最后一次写入整行替换丢掉）
+        // - 既有 success/already 但 reward 为空（代理捕获的 already 形态常无 reward）
+        //   且本次 detail 带 reward → 仅补 reward 空洞（升级不改名）
+        // - fail/skip/无记录 → 正常补记升级为 success
         let f = crate::doubao_checkin_results::load(&data_dir);
-        let already_recorded = f
+        let prev = f
             .days
             .get(&day)
             .and_then(|d| d.accounts.get(&uid))
-            .map(|p| matches!(p.status.as_str(), "success" | "already"))
-            .unwrap_or(false);
-        if already_recorded {
-            return;
-        }
+            .cloned();
         let reward = detail.get("reward_amount").and_then(Value::as_i64);
+        if let Some(p) = &prev {
+            if matches!(p.status.as_str(), "success" | "already") {
+                if p.reward.is_some() || reward.is_none() {
+                    return; // 无 reward 空洞可补（已有 reward，或本次也无 reward）
+                }
+                // 仅补空洞：保留原状态/原时间戳语义，仅回填 reward 字段。
+                // 残余窗口（已知权衡）：load 判定与 record_day_at 落库之间他方
+                // （代理捕获/manual）若刚落了带 reward 的 success，本写入按
+                // record_day 的 success→success 最后写入者胜整行替换——reward
+                // 同源（同账号同日 detail 的 reward_amount），数值一致的实证下
+                // 仅 updated_at 被刷新；record_day_at 进程锁+跨进程锁已把窗口
+                // 压到最小，与 doubao_checkin_results 降级路径「重读~save 间竞态」
+                // 同款已知权衡口径
+                crate::doubao_checkin_results::record_day_at(
+                    &data_dir,
+                    [(
+                        uid.clone(),
+                        p.name.clone(),
+                        p.status.clone(),
+                        reward,
+                        None,
+                        day.clone(),
+                    )],
+                    false,
+                );
+                append_history(
+                    &data_dir,
+                    json!({
+                        "ts": fs_utils::now_ts(), "kind": "checkin", "uid": uid, "ok": true,
+                        "status": "success", "reward": reward,
+                        "summary": "pending 复查：detail 确认已签，补记既有成功记录的 reward 空洞",
+                        "source": "pending-recheck",
+                    }),
+                );
+                return;
+            }
+        }
         crate::doubao_checkin_results::record_day_at(
             &data_dir,
             [(
@@ -1835,6 +1996,64 @@ mod doubao_checkin_tests {
         assert_eq!(p["total_amount"], 0);
     }
 
+    #[test]
+    fn has_signin_task_缺失时为false() {
+        // 2026-12 审查 P2-4：run_one 提交前据该字段 skip 未投放账号（不再发无效写请求）
+        let body = json!({"code": 0, "data": {"tasks": [{"task_kind": "chat_activity"}]}});
+        let p = parse_detail(&body);
+        assert_eq!(p["has_signin_task"], false);
+        let body2 = json!({"code": 0, "data": {}});
+        assert_eq!(parse_detail(&body2)["has_signin_task"], false);
+    }
+
+    // ── detail_malformed（2026-12 审查：解析门控——形态损坏归 fail 重试链，
+    //    仅「tasks 数组存在但无 daily_signin 项」判未投放 skip）──
+
+    #[test]
+    fn detail_malformed_信封缺失或非对象() {
+        // data 信封缺失（维护态空载荷形态）
+        let body = json!({"code": 0});
+        let p = parse_detail(&body);
+        assert_eq!(p["detail_malformed"], true, "data 缺失应判形态损坏");
+        // data 非对象（字符串/null/数组）
+        assert_eq!(parse_detail(&json!({"code": 0, "data": "maint"}))["detail_malformed"], true);
+        assert_eq!(parse_detail(&json!({"code": 0, "data": null}))["detail_malformed"], true);
+        assert_eq!(parse_detail(&json!({"code": 0, "data": []}))["detail_malformed"], true);
+    }
+
+    #[test]
+    fn detail_malformed_tasks键缺失或非数组() {
+        // data 是对象但 tasks 键缺失（上游 tasks 挪位/改名形态）
+        let body = json!({"code": 0, "data": {"progress": {"total_amount": 100}}});
+        let p = parse_detail(&body);
+        assert_eq!(p["detail_malformed"], true, "tasks 键缺失应判形态损坏");
+        // tasks 非数组（对象/字符串）
+        assert_eq!(
+            parse_detail(&json!({"code": 0, "data": {"tasks": {}}}))["detail_malformed"],
+            true
+        );
+        assert_eq!(
+            parse_detail(&json!({"code": 0, "data": {"tasks": "gone"}}))["detail_malformed"],
+            true
+        );
+    }
+
+    #[test]
+    fn detail_malformed_空tasks数组不算损坏() {
+        // tasks 数组存在但为空 = 明确「无任务项」→ 未投放判定（has_signin_task=false），
+        // 不得误判为形态损坏走 fail 重试链
+        let body = json!({"code": 0, "data": {"tasks": []}});
+        let p = parse_detail(&body);
+        assert_eq!(p["detail_malformed"], false);
+        assert_eq!(p["has_signin_task"], false);
+        // 正常结构同样不损坏（回归防误伤）
+        let ok = parse_detail(&json!({"code": 0, "data": {"tasks": [
+            {"task_kind": "daily_signin", "task_status": 1}
+        ]}}));
+        assert_eq!(ok["detail_malformed"], false);
+        assert_eq!(ok["has_signin_task"], true);
+    }
+
     // ── parse_claim_outcome（修复②：信封 code=0 ≠ 领取成功；审查 #2：幂等归 already）──
 
     #[test]
@@ -1876,6 +2095,19 @@ mod doubao_checkin_tests {
     #[test]
     fn claim_业务层明确拒绝_非确认中() {
         let b = json!({"code": 0, "data": {
+            "biz_error": {"code": 8, "message": "当前暂不符合领取条件"}
+        }});
+        let (ok, already, pending, msg) = parse_claim_outcome(&b);
+        assert!(!ok && !already && !pending && msg.contains("不符合领取条件"));
+    }
+
+    #[test]
+    fn claim_biz_error优先于checkin_date兜底() {
+        // 2026-12 审查 P3-9：判定顺序——上游拒绝回执若恰好携带 checkin_date
+        // （形态变化/历史残留），必须按明确拒绝处理（不误判 already 漏落拒绝标记）
+        let b = json!({"code": 0, "data": {
+            "checked_in": false,
+            "checkin_date": "2026-12-16",
             "biz_error": {"code": 8, "message": "当前暂不符合领取条件"}
         }});
         let (ok, already, pending, msg) = parse_claim_outcome(&b);
@@ -1959,6 +2191,28 @@ mod doubao_checkin_tests {
         ]}});
         let p = parse_detail(&body);
         assert_eq!(p["task_status"], 1);
+    }
+
+    /// 回归（2026-12 审查 P2-3）：会话失效标记——710012001 uid 置 expired=true，
+    /// 被删账号不复活、已标记账号不重复计数
+    #[test]
+    fn mark_accounts_expired_置expired且不复活被删账号() {
+        let mut latest = json!({"accounts": [
+            {"user_id": "u1", "session_id": "sid-A", "expired": false},
+            {"user_id": "u3", "session_id": "sid-C"},
+        ]});
+        let uids = vec!["u1".to_string(), "u2".to_string(), "u3".to_string()];
+        let merged = mark_accounts_expired(&mut latest, &uids);
+        assert_eq!(merged, 2, "u1/u3 首次标记计数，u2 被删不复活不计");
+        let accounts = latest["accounts"].as_array().unwrap();
+        let a1 = accounts.iter().find(|a| a["user_id"] == "u1").unwrap();
+        assert_eq!(a1["expired"], true);
+        let a3 = accounts.iter().find(|a| a["user_id"] == "u3").unwrap();
+        assert_eq!(a3["expired"], true);
+        assert_eq!(accounts.len(), 2);
+        // 重复标记不再计数（避免无意义写盘）
+        let merged2 = mark_accounts_expired(&mut latest, &uids);
+        assert_eq!(merged2, 0);
     }
 
     /// 回归（两阶段回写）：签到合并只动签到相关字段——窗口内新入池账号保留、

@@ -7,6 +7,7 @@ mod device_proxy;
 mod doubao_checkin_results;
 mod events;
 mod fs_utils;
+mod fork;
 mod icube_auth;
 mod jwt;
 mod models;
@@ -459,6 +460,7 @@ fn main() {
             commands::api_server::api_server_status,
             commands::api_server::pool_list,
             commands::api_server::pool_set,
+            commands::api_server::pool_reserve_reset,
             commands::api_server::pool_status,
             commands::api_server::wb_pool_status,
             commands::api_server::qoder_pool_status,
@@ -567,6 +569,7 @@ fn main() {
             commands::oauth::oauth_get_login_url,
             commands::oauth::oauth_parse_callback,
             commands::oauth::oauth_login,
+            commands::oauth::device_binding_stats,
             commands::oauth_loopback::oauth_start_loopback,
             commands::oauth_loopback::oauth_stop_loopback,
             commands::trae_apps::apps_accounts_discover,

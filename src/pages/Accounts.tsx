@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Camera,
   Download,
   Eye,
@@ -33,7 +34,7 @@ import { api } from '../lib/tauri';
 import { withMinDelay } from '../lib/delay';
 import { runBatch } from '../lib/batch';
 import { copyText } from '../lib/clipboard';
-import type { AccountView, DiscoveredAccount, ImportPreview, TagView } from '../types';
+import type { AccountView, DeviceBindingStat, DiscoveredAccount, ImportPreview, TagView } from '../types';
 import { AddAccountModal } from './accounts/AddAccountModal';
 import { CooldownBadge } from './accounts/CooldownBadge';
 import { PoolStatusBadge } from './accounts/PoolStatusBadge';
@@ -273,6 +274,46 @@ export default function Accounts() {
     void refreshTags();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshAccounts, refreshGroups, refreshLocalEntitlement]);
+
+  // 设备绑定分布预警：真实凭证绑定数达阈值或已被服务端标记超限时横幅提示。
+  // 随账号列表变化重拉（OAuth 登录/删除账号后回到本页即可见最新分布）
+  const [deviceBindings, setDeviceBindings] = useState<DeviceBindingStat[]>([]);
+  // 请求序号守卫（审查问题5）：账号列表快速连续变化时两次统计请求并发，后完成的
+  // 旧响应覆盖新数据会让横幅短暂显示陈旧分布——响应到达时仅最新序号落地
+  const deviceBindingsSeqRef = useRef(0);
+  // 失败首提示去重（审查问题5 Low）：绑定统计加载失败此前静默假阴性，「绑定超限致
+  // 全部账号不可用」场景失去预警——补 toast 反馈，但每个失败片段仅首提示一次，
+  // 恢复成功后复位，防每个刷新周期刷屏
+  const deviceBindingsFailToastedRef = useRef(false);
+  useEffect(() => {
+    const seq = ++deviceBindingsSeqRef.current;
+    api.accounts
+      .deviceBindingStats()
+      .then((rows) => {
+        if (seq !== deviceBindingsSeqRef.current) return;
+        setDeviceBindings(rows);
+        // 恢复成功复位失败标记，下次失败再提示一次
+        deviceBindingsFailToastedRef.current = false;
+      })
+      .catch(() => {
+        if (seq !== deviceBindingsSeqRef.current) return;
+        // 失败保留上次成功数据（陈旧但优于空白假阴性），仅首次失败提示
+        if (!deviceBindingsFailToastedRef.current) {
+          deviceBindingsFailToastedRef.current = true;
+          toast('warn', '设备绑定分布预警加载失败：本条横幅可能不是最新状态，请刷新重试');
+        }
+      });
+  }, [accounts, toast]);
+
+  /** 服务端绑定上限未知（用户反馈 15 个账号触发），10 起预警 */
+  const DEVICE_BINDING_WARN_THRESHOLD = 10;
+  const riskyBindings = useMemo(
+    () =>
+      deviceBindings.filter(
+        (d) => d.saturated || (d.source === 'real' && d.bound_accounts >= DEVICE_BINDING_WARN_THRESHOLD),
+      ),
+    [deviceBindings],
+  );
 
   const onDelete = async (a: AccountView) => {
     setDeleteTarget(a);
@@ -534,6 +575,37 @@ export default function Accounts() {
 
       {/* 切换/保存进度面板（issue #44 遗留项：含「续期 JWT」内的切换流程） */}
       <SwitchProgressPanel />
+
+      {riskyBindings.length > 0 && (
+        <div className="mb-5 flex items-start gap-3 rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm dark:border-amber-700 dark:bg-amber-900/20">
+          <AlertTriangle size={18} className="mt-0.5 shrink-0 text-amber-500" />
+          <div className="text-amber-700 dark:text-amber-300">
+            <div className="font-medium">
+              检测到 {riskyBindings.length} 台设备的账号绑定数接近或达到服务端上限
+            </div>
+            <div className="mt-0.5 text-xs">
+              服务端按设备统计账号绑定数，超限后该设备上的全部账号将无法使用（报错「该设备绑定的账户数量已达上限」），且删除本地账号不会解除绑定：
+              {riskyBindings.map((d) => (
+                <div key={d.device_id}>
+                  {/* 审查问题6：设备 id 长度 ≥10 才做首尾掩码切片——7–9 位时
+                      slice(0,6) 与 slice(-4) 内容重叠导致展示重复字符，短串直接全显 */}
+                  · 设备 {d.device_id.length >= 10 ? `${d.device_id.slice(0, 6)}…${d.device_id.slice(-4)}` : d.device_id}
+                  （{d.source === 'real' ? '本机凭证' : d.source === 'synthetic' ? '虚拟设备' : '派生设备'}）绑定 {d.bound_accounts} 个账号
+                  {/* 审查问题5 Low：saturated_since 为 null 时省略括号（三态渲染），
+                      不再渲染「已被服务端标记超限（）」空括号 */}
+                  {d.saturated
+                    ? d.saturated_since
+                      ? `，已被服务端标记超限（${d.saturated_since}）`
+                      : '，已被服务端标记超限'
+                    : ''}
+                  ：{d.account_names.join('、')}
+                </div>
+              ))}
+              解决：对相关账号重新执行一次 OAuth 登录（自动轮换到未绑定设备或独立虚拟设备身份），并在 Trae 客户端解绑不再使用的账号以释放配额。
+            </div>
+          </div>
+        </div>
+      )}
 
       <div className="mb-3 flex flex-wrap items-center gap-2 text-sm">
         <button
@@ -967,6 +1039,7 @@ export default function Accounts() {
         open={batchDeleteOpen}
         names={selectedAccounts.map((a) => a.name || a.user_id)}
         busy={batchBusy}
+        warnDeviceBinding
         onClose={() => setBatchDeleteOpen(false)}
         onConfirm={() => void confirmBatchDelete()}
       />

@@ -25,7 +25,7 @@
 
 /// Keychain 条目定位（macOS 专用）：服务名 = 应用域 + 账户名 = 用途
 #[cfg(target_os = "macos")]
-pub const KEYCHAIN_SERVICE: &str = "com.aiwork.assistant.vault";
+pub const KEYCHAIN_SERVICE: &str = crate::fork::KEYCHAIN_SERVICE;
 #[cfg(target_os = "macos")]
 pub const KEYCHAIN_ACCOUNT: &str = "stronghold-master";
 

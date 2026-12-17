@@ -35,6 +35,7 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::state::AppState;
+use crate::fs_utils;
 
 // ── 平台标识 ────────────────────────────────────────────────────────────────
 
@@ -305,15 +306,15 @@ pub fn is_risk_control_failure(platform: &str, r: &TodayStatus) -> bool {
         // Trae：结果表无 message，风控类失败由调度器既有 error_type 分类兜底
         PLAT_TRAE => false,
         // WorkBuddy / buddy-ai：封禁/限制类关键词（对齐 wb_common::refresh_fail_hint
-        // 口径，不含 forbidden——WAF 403 拦截页误报）
+        // 口径，不含 forbidden——WAF 403 拦截页误报）。「频率」「频繁」不收入终态
+        // （2026-12 审查 H-1）：典型的 429 暂态限流文案，固定模式下走调度器退避冷却
+        // 后重试大概率自愈；随机模式若按终态当日停手则漏签——账号级封禁词才终态
         PLAT_WB | PLAT_BUDDY_AI => {
             m.contains("disabled")
                 || m.contains("banned")
                 || m.contains("suspended")
                 || m.contains("blocked")
                 || m.contains("风控")
-                || m.contains("频率")
-                || m.contains("频繁")
         }
         // 豆包：IP/设备级风控信号（is_risk_stop_signal 同口径：HTTP 429 /
         // 710022004 风控验证码）与账号级风控文案
@@ -433,7 +434,9 @@ pub fn skip_payload(label: &str, plan: &DuePlan) -> Value {
     } else {
         serde_json::json!({
             "ok": true,
-            "skipped": format!("{label}随机签到：今日 {} 个账号均已到终态（完成/已签/风控忽略/终态失败），无需再签", plan.settled),
+            // settled 含「达当日尝试上限停手」账号（非真正完成），分两段计数如实
+            // 归因：运维看文案能区分「全部签完」与「达限停手」两种形态
+            "skipped": format!("{label}随机签到：今日 {} 个账号已全部完成/终态停手（含达当日尝试上限）", plan.settled),
             "skipped_all_done": true,
         })
     }
@@ -461,6 +464,11 @@ pub struct DuePlan {
 ///   风控类失败与已签账号直接跳过。
 /// 冷却判定（纯函数便于单测）：`Some(true)` = 当日终态（冷却终点越过当日，
 /// 永久类/拨明日，当日不再重试）、`Some(false)` = 当日内稍后重试、`None` = 未在冷却。
+/// 边界 = 北京次日零点（today_end 取当日 23:59:59，等价次日零点前 1s）而非
+/// next_0400——PlanLimit「取早」修复（min(12h, 次日04:00)）使深夜 00:00–03:59
+/// 命中的长冷却落在当日 04:00 到期，若用 next_0400 当边界会把该形态漏判成
+/// 「越过当日」终态、误关当日（2026-12 审查问题1）。当日内到期 = pending：
+/// 不 mark_run（skipped_pending_random）、静默，冷却到期后自然补签。
 /// `until` 单位 = UTC 秒（trae_checkin::save_cooldown）
 fn cooldown_verdict(until: i64, now_s: i64, today_end_s: i64) -> Option<bool> {
     if until <= now_s {
@@ -468,6 +476,28 @@ fn cooldown_verdict(until: i64, now_s: i64, today_end_s: i64) -> Option<bool> {
     } else {
         Some(until > today_end_s)
     }
+}
+
+// ── 随机模式当日尝试上限（2026-12 审查问题2）───────────────────────────────
+
+/// 随机模式单账号当日真实签到尝试上限：上游对当日重复签到返回「频率/频繁」类
+/// 硬限流文案（非风控终态，is_risk_control_failure 有意不收入——429 暂态限流
+/// 固定模式退避冷却后大概率自愈），随机模式按 30 分钟节流（failed_recently）
+/// 持续真实重试，上游若为当日硬限则单账号最多 ~28 次/日真实打上游。达上限按
+/// 终态 settled（当日不再重试），次日计数随日期键惰性重置
+const RANDOM_DAILY_ATTEMPT_CAP: u32 = 6;
+/// 尝试计数 kv 键：{ "date": 当日, "counts": { "<platform>|<uid>": {n, ts} } }。
+/// 按平台分段防跨池 uid 撞键；ts 记上次计数时的结果行 updated_at 快照
+const KV_RANDOM_ATTEMPT_KEY: &str = "random_attempt_counters";
+
+/// 尝试上限判定（纯函数便于单测）：结果行落库时间（updated_at）晚于上次计数
+/// 快照 = 发生了一次真实签到尝试（成功/失败均落结果行；冷却中/未到时刻的
+/// tick 不产生新结果行 → 不计数，不烧合法补签机会）。
+/// 返回 (是否达限, 有效计数, 是否有新计数)；updated_at 缺失/未推进不计新数
+fn attempt_cap_verdict(n: u32, last_ts: &str, updated_at: &str) -> (bool, u32, bool) {
+    let fresh = !updated_at.is_empty() && updated_at > last_ts;
+    let n_eff = n + u32::from(fresh);
+    (n_eff >= RANDOM_DAILY_ATTEMPT_CAP, n_eff, fresh)
 }
 
 pub fn filter_due(
@@ -492,19 +522,67 @@ pub fn filter_due(
     //   skipped_all_done 正常 mark_run 关闭当日；启动补签直接跳过）；
     // - 当日内短冷却（Server/Client 600s 等）→ 随机模式计入 pending（冷却到期
     //   自然重试），启动补签保持 due（一次性入口接受重试，行为不回退）。
+    // 冷却表为只读判定点（本函数不写回），读失败折空表不会破坏写链；但宽松
+    // 读会把「永久冷却账号被重新探测」静默化——先走严格版，Err（读库失败/
+    // 损坏行）落 app_log 可观测后降级宽松读（保留可读条目，仅丢损坏行），
+    // 一次瞬态读失败不至于当日全平台停止重试
     let cooldowns = if platform == PLAT_TRAE {
-        crate::store::docs::account_cooldowns_load(&crate::store::db(&st.data_dir)).cooldowns
+        let db = crate::store::db(&st.data_dir);
+        match crate::store::docs::account_cooldowns_load_checked(&db) {
+            Ok(f) => f.cooldowns,
+            Err(e) => {
+                fs_utils::app_log(
+                    &st.data_dir,
+                    &format!("[随机签到] Trae 冷却表严格读取失败（降级宽松读，损坏行将被丢弃）: {e}"),
+                );
+                // 醒目告警（审查问题7 Low）：降级宽松读若整表折空（rows_all 失败
+                // unwrap_or_default / 全部行损坏），永久哨兵（SessionDead 等永久冷却）
+                // 一并丢失——恒非终态账号会被当日真实重签。空表即「全部冷却条目
+                // 不可用」，单独落一条告警供巡检定位（区别于行级损坏的常规降级日志）
+                let loose = crate::store::docs::account_cooldowns_load(&db).cooldowns;
+                if loose.is_empty() {
+                    fs_utils::app_log(
+                        &st.data_dir,
+                        "[随机签到] 告警: Trae 冷却表降级宽松读后仍为空——全部冷却条目不可用，永久冷却哨兵丢失，本日冷却账号可能被真实重签",
+                    );
+                }
+                loose
+            }
+        }
     } else {
         Default::default()
     };
     let now_s = chrono::Local::now().timestamp();
     use chrono::TimeZone;
+    // 当日边界 = 本地当日 23:59:59（≈ 北京次日零点前 1s），非 next_0400：
+    // PlanLimit 冷却「取早」修复后长冷却可落在当日内到期（如深夜 00:00–03:59
+    // 命中 → 当日 04:00 解冻），当日内到期必须计 pending 留补签窗口（审查问题1）
     let today_end_s = chrono::Local::now()
         .date_naive()
         .and_hms_opt(23, 59, 59)
         .and_then(|t| chrono::Local.from_local_datetime(&t).single())
         .map(|t| t.timestamp())
         .unwrap_or(i64::MAX);
+    // 当日尝试上限计数读取（审查问题2）：日期键不匹配 = 次日首次读取，惰性
+    // 重置（无独立定时任务）；读取失败/损坏按空表处理（宁放行勿误杀合法签到，
+    // fail-open——上限判定是防滥用护栏而非安全闸）
+    let today = crate::checkin_results::today_key();
+    let attempt_doc: Value = crate::store::db(&st.data_dir)
+        .kv_get_raw(KV_RANDOM_ATTEMPT_KEY)
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let attempt_fresh_day = attempt_doc.get("date").and_then(Value::as_str) == Some(today.as_str());
+    let attempt_counts: serde_json::Map<String, Value> = if attempt_fresh_day {
+        attempt_doc
+            .get("counts")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        Default::default()
+    };
+    // 本轮的新计数暂存（达限的新尝试同样记数，供尾部统一写回）
+    let mut attempt_bumps: Vec<(String, u32, String)> = Vec::new();
     let mut plan = DuePlan::default();
     for uid in all_uids {
         if let Some(cd) = cooldowns.get(uid.as_str()) {
@@ -514,6 +592,8 @@ pub fn filter_due(
                     continue;
                 }
                 Some(false) if random_mode => {
+                    // 当日内冷却（含 PlanLimit 取早后落在当日的形态）：静默等待，
+                    // 冷却到期后由后续 tick 自然补签——不 mark_run、不烧尝试额度
                     plan.pending += 1;
                     continue;
                 }
@@ -539,6 +619,30 @@ pub fn filter_due(
             }
             continue;
         }
+        // 随机模式当日尝试上限（审查问题2）：结果行有推进（updated_at 变新 =
+        // 真实打过上游并落了结果行）才计数；达限按终态 settled 当日停手，
+        // 上游次日重置后计数随日期键惰性清零。仅随机模式生效（启动补签一次性
+        // 入口无高频重试面）
+        if random_mode {
+            let key = format!("{platform}|{uid}");
+            let entry = attempt_counts.get(&key);
+            let n = entry
+                .and_then(|e| e.get("n"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32;
+            let last_ts = entry
+                .and_then(|e| e.get("ts"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let (capped, n_eff, fresh) = attempt_cap_verdict(n, last_ts, &r.updated_at);
+            if fresh {
+                attempt_bumps.push((key, n_eff, r.updated_at.clone()));
+            }
+            if capped {
+                plan.settled += 1;
+                continue;
+            }
+        }
         // 今日有未终态记录（普通失败/无结果）：随机模式下也按时刻判定到期
         //（首次失败发生在时刻之后，重试不该抢跑后续时段；启动补签一律重试）
         if random_mode {
@@ -554,6 +658,40 @@ pub fn filter_due(
             }
         } else {
             plan.due.push(uid.clone());
+        }
+    }
+    // 尝试计数写回（kv_update 原子读改写，CLI/GUI 双进程并发安全）。fail-open：
+    // 写失败仅损失一次计数放宽上限，不阻断签到主链路（上限是防滥用护栏而非安全
+    // 闸），但失败必须落日志留痕——连续写失败会让上限护栏整体失效且无任何痕迹，
+    // 与 claim_rejected_mark 等既有「尽力而为写回失败落 app_log」口径一致
+    if !attempt_bumps.is_empty() {
+        let bump_n = attempt_bumps.len();
+        if let Err(e) = crate::store::db(&st.data_dir).kv_update::<String>(KV_RANDOM_ATTEMPT_KEY, |v| {
+            if !v.is_object() {
+                *v = serde_json::json!({ "date": today, "counts": {} });
+            }
+            let obj = v.as_object_mut().ok_or("attempt doc not object")?;
+            // 跨日惰性重置：读侧已按当日快照计算（attempt_fresh_day=false 时
+            // attempt_counts 为空表），写侧同步翻牌日期键并重建 counts
+            if obj.get("date").and_then(Value::as_str) != Some(today.as_str()) {
+                obj.clear();
+                obj.insert("date".into(), serde_json::json!(today));
+                obj.insert("counts".into(), serde_json::json!({}));
+            }
+            let counts = obj
+                .entry("counts".to_string())
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(m) = counts.as_object_mut() {
+                for (key, n, ts) in &attempt_bumps {
+                    m.insert(key.clone(), serde_json::json!({ "n": n, "ts": ts }));
+                }
+            }
+            Ok(true)
+        }) {
+            fs_utils::app_log(
+                &st.data_dir,
+                &format!("[随机签到] 告警: 当日尝试计数写回失败 {bump_n} 条（上限护栏放宽，下次命中重试）: {e}"),
+            );
         }
     }
     plan
@@ -841,5 +979,43 @@ mod tests {
         assert!(is_settled(PLAT_WB, &s("skip", "体验版未满足资格")));
         assert!(is_settled(PLAT_WB, &s("fail", "account blocked")));
         assert!(!is_settled(PLAT_WB, &s("fail", "网络超时")));
+    }
+
+    /// 「频率/频繁」限流文案剔除口径（审查问题2 回归锁定，按现状 3.9.10 收窄
+    /// 后的 is_risk_control_failure 断言）：429 纯限流不判终态（可重试），混合
+    /// 封禁词仍判终态；「频率」「频繁」在 WB/buddy-ai 与豆包侧均不收入终态词表
+    #[test]
+    fn frequency_limit_wording_not_terminal() {
+        let fail = |m: &str| TodayStatus { status: "fail".into(), message: m.into(), fail_kind: String::new(), updated_at: String::new() };
+        // WB/buddy-ai：429/频率/频繁 纯限流 → 可重试非终态
+        assert!(!is_risk_control_failure(PLAT_WB, &fail("请求过于频繁（HTTP 429）")));
+        assert!(!is_risk_control_failure(PLAT_WB, &fail("操作频率超限，请稍后再试")));
+        assert!(!is_risk_control_failure(PLAT_BUDDY_AI, &fail("签到频繁，稍后重试")));
+        // WB：混合封禁词仍判终态（账号级封禁不受限流词排除影响）
+        assert!(is_risk_control_failure(PLAT_WB, &fail("请求过于频繁，account disabled")));
+        assert!(is_risk_control_failure(PLAT_WB, &fail("banned: 频繁请求")));
+        // 豆包：「限流」是终态词（is_risk_stop_signal 同口径），「频率/频繁」不是
+        assert!(is_risk_control_failure(PLAT_DOUBAO, &fail("触发限流")));
+        assert!(!is_risk_control_failure(PLAT_DOUBAO, &fail("请求频率过高")));
+    }
+
+    /// 随机模式当日尝试上限（审查问题2 回归）：结果行推进才计数、达限终态、
+    /// updated_at 缺失/未推进不烧额度、恰好达限边界
+    #[test]
+    fn attempt_cap_verdict_rules() {
+        // 无历史 + 新结果行：计数 1，未达限
+        assert_eq!(attempt_cap_verdict(0, "", "2026-12-16 09:00:00"), (false, 1, true));
+        // 历史计数 + 结果行推进：累加
+        assert_eq!(attempt_cap_verdict(3, "2026-12-16 09:00:00", "2026-12-16 09:30:00"), (false, 4, true));
+        // 达限边界：第 6 次新尝试恰达上限（n=5 时计入第 6 次 → capped）
+        assert_eq!(attempt_cap_verdict(5, "2026-12-16 09:00:00", "2026-12-16 09:30:00"), (true, 6, true));
+        // 已达限 + 无新结果行（冷却中 tick 重读）：保持达限但不重复计数
+        assert_eq!(attempt_cap_verdict(6, "2026-12-16 09:30:00", "2026-12-16 09:30:00"), (true, 6, false));
+        // 冷却中/未到时刻（无结果行推进）：不计数不达限——不烧合法补签机会
+        assert_eq!(attempt_cap_verdict(5, "2026-12-16 09:30:00", "2026-12-16 09:30:00"), (false, 5, false));
+        // updated_at 缺失（老平台无时间戳）：不计新数、不达限（fail-open）
+        assert_eq!(attempt_cap_verdict(5, "2026-12-16 09:00:00", ""), (false, 5, false));
+        // 结果行时间戳回退（时钟回拨/乱序写）：不视为新尝试
+        assert_eq!(attempt_cap_verdict(5, "2026-12-16 10:00:00", "2026-12-16 09:30:00"), (false, 5, false));
     }
 }

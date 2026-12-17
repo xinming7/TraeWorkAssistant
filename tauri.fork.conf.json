@@ -1,0 +1,33 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "AI Work 助手 Fork",
+  "mainBinaryName": "ai-work-assistant",
+  "identifier": "com.xinming7.aiwork.assistant.fork",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "AI Work 助手 Fork",
+        "width": 1180,
+        "height": 760,
+        "minWidth": 960,
+        "minHeight": 600,
+        "decorations": false,
+        "resizable": true,
+        "center": true,
+        "maximized": true
+      }
+    ]
+  },
+  "bundle": {
+    "targets": ["dmg", "app"],
+    "icon": ["icons/icon.icns"],
+    "shortDescription": "AI Work 助手 Fork（独立 macOS 发行版）",
+    "longDescription": "AI Work 助手 Fork，独立 Bundle ID 与数据目录，可与官方版并行安装。",
+    "publisher": "xinming7",
+    "macOS": {
+      "signingIdentity": "-",
+      "minimumSystemVersion": "12.0"
+    }
+  }
+}

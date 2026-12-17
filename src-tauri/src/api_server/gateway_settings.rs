@@ -31,7 +31,7 @@ pub struct GatewaySettings {
 }
 
 fn default_port() -> u16 {
-    7864
+    crate::fork::DEFAULT_API_PORT
 }
 
 fn default_host() -> String {
@@ -182,7 +182,7 @@ mod tests {
     fn t02_defaults_when_no_legacy() {
         let f = fixture(None);
         let s = load(&f.dir);
-        assert_eq!(s.port, 7864);
+        assert_eq!(s.port, crate::fork::DEFAULT_API_PORT);
         assert_eq!(s.default_model, "deepseek-v4-flash");
         assert!(crate::store::db(&f.dir).kv_get_raw("api_gateway_settings").is_some());
     }

@@ -60,7 +60,7 @@ export default function GatewayHelpModal({ open, onClose }: { open: boolean; onC
   // 局域网网卡 IPv4（issue #34：网关 0.0.0.0 监听后的接入地址展示）
   const [lanIps, setLanIps] = useState<LanIfaceIp[]>([]);
 
-  const port = gw?.port ?? 7864;
+  const port = gw?.port ?? 7866;
   const base = `http://127.0.0.1:${port}`;
 
   useEffect(() => {

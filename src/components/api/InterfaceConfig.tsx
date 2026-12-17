@@ -57,7 +57,7 @@ export default function InterfaceConfig() {
   const toast = useAppStore((s) => s.pushToast);
   const settings = useAppStore((s) => s.settings);
   const [gw, setGw] = useState<GatewaySettings | null>(null);
-  const [port, setPort] = useState(7864);
+  const [port, setPort] = useState(7866);
   const [host, setHost] = useState('127.0.0.1');
   const [model, setModel] = useState('glm-5.3');
   const [models, setModels] = useState<UnifiedModel[]>([]);
@@ -190,7 +190,7 @@ export default function InterfaceConfig() {
 
   /** F-83：复制当前客户端 Tab 的配置片段（issue #174，copiedTab 2 秒复位防重复点击误觉） */
   const copyClientExample = async (key: ClientExampleKey) => {
-    const p = gw?.port ?? 7864;
+    const p = gw?.port ?? 7866;
     const m = gw?.default_model ?? 'glm-5.3';
     const example = buildClientExamples(p, m, lanIps)[key];
     if (await copyText(example)) {
@@ -380,7 +380,7 @@ export default function InterfaceConfig() {
           <div className="space-y-1.5">
             <div>
               <span className="text-slate-400">接口地址：</span>
-              <code className="break-all text-[11px]">http://127.0.0.1:{gw?.port ?? 7864}/v1</code>
+              <code className="break-all text-[11px]">http://127.0.0.1:{gw?.port ?? 7866}/v1</code>
             </div>
             <div>
               <span className="text-slate-400">局域网接入：</span>
@@ -400,7 +400,7 @@ export default function InterfaceConfig() {
                         className="block break-all text-[11px]"
                         title={`网卡：${e.name}`}
                       >
-                        http://{e.ip}:{gw?.port ?? 7864}/v1（{e.name}）
+                        http://{e.ip}:{gw?.port ?? 7866}/v1（{e.name}）
                       </code>
                     ))
                   ) : (
@@ -421,13 +421,13 @@ export default function InterfaceConfig() {
               <span className="text-slate-400">其他端点：</span>
             </div>
             <code className="block break-all text-[11px]">
-              POST http://127.0.0.1:{gw?.port ?? 7864}/v1/messages（Anthropic 兼容，x-api-key 鉴权）
+              POST http://127.0.0.1:{gw?.port ?? 7866}/v1/messages（Anthropic 兼容，x-api-key 鉴权）
             </code>
             <code className="block break-all text-[11px]">
-              GET http://127.0.0.1:{gw?.port ?? 7864}/v1/models（统一模型目录）
+              GET http://127.0.0.1:{gw?.port ?? 7866}/v1/models（统一模型目录）
             </code>
             <code className="block break-all text-[11px]">
-              GET http://127.0.0.1:{gw?.port ?? 7864}/health
+              GET http://127.0.0.1:{gw?.port ?? 7866}/health
             </code>
             <div className="border-t border-slate-200 pt-1.5 dark:border-zinc-700/60">
               <span className="text-slate-400">模型档位：</span>
@@ -469,7 +469,7 @@ export default function InterfaceConfig() {
               </button>
             </div>
             <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-all rounded-md border border-slate-200 bg-white p-2.5 font-mono text-[11px] leading-relaxed text-slate-600 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300">
-              {buildClientExamples(gw?.port ?? 7864, gw?.default_model ?? 'glm-5.3', lanIps)[exampleTab]}
+              {buildClientExamples(gw?.port ?? 7866, gw?.default_model ?? 'glm-5.3', lanIps)[exampleTab]}
             </pre>
             <p className="mt-1.5 text-[11px] text-slate-400">
               片段中的 &lt;API Key&gt; 请替换为「API Keys 管理」中创建的完整 Key（ck_ 前缀）；模型 ID 可换成统一目录内任一模型。
