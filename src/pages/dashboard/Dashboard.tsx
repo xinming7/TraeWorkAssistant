@@ -7,7 +7,7 @@ import { SOURCE_LABELS, SOURCES, type BoardSource } from '../../components/Chart
 import { api } from '../../lib/tauri';
 import { useAppStore } from '../../store';
 import { withMinDelay } from '../../lib/delay';
-import { fmtCredits, dateStrToEndTs } from '../../lib/format';
+import { fmtCredits, dateStrToEndTs, UNPACKED_DIFF_EPS } from '../../lib/format';
 import KpiRow, { type PlatformKpi, type PlatformScope } from './KpiRow';
 // D2/D3（审查修复清单 v1.4.9）：KPI「今日新增」按账号筛选推导
 import { qoderEarnedByDateFiltered, traeEarnedByDateFiltered, wbEarnedByDateFiltered } from './adapters';
@@ -658,8 +658,10 @@ export default function CreditsDashboard({ platform }: { platform: Platform }) {
       // 与 Buddy buddyKpi 循环同构）；无明细（老缓存）→ 回退账号级汇总（原实现）
       if (a.credit_packs != null) {
         for (const p of a.credit_packs ?? []) {
-          // 包计数与到期日历对齐：remaining > 0 才计（已用完不计，Buddy 同款口径）
-          if (p.remaining <= 0) continue;
+          // 包计数与到期日历对齐：remaining > 0 才计（已用完不计，Buddy 同款口径）；
+          // remaining ?? 0 统一缺失口径（审查问题7：直接 <=0 在字段缺失时条件恒假
+          // 会误计为有效包，与下方求和的 ?? 0 口径不一致）
+          if ((p.remaining ?? 0) <= 0) continue;
           packages += 1;
           // 长期有效哨兵（2100-01-01）远大于 horizon 自然排除；下限 now 排除已过期包
           if (p.expire_time > nowSec && p.expire_time <= horizon) {
@@ -728,14 +730,21 @@ export default function CreditsDashboard({ platform }: { platform: Platform }) {
     let expiring = 0;
     for (const a of accs) {
       totalCredits += a.balance ?? 0;
+      let sumPkgs = 0;
       for (const p of a.packages ?? []) {
-        // 包计数与到期日历对齐：remaining > 0 才计
-        if (p.remaining <= 0) continue;
+        // 差额求和与后端 packages_remaining_sum / 到期日历同口径：全部包计入
+        //（remaining 缺失按 0，负值不剔除），仅包计数/即将到期跳过剩余 ≤ 0
+        sumPkgs += p.remaining ?? 0;
+        // 包计数与到期日历对齐：remaining > 0 才计（缺失按 0，审查问题7 口径统一）
+        if ((p.remaining ?? 0) <= 0) continue;
         packages += 1;
         if (p.expire_ts != null && p.expire_ts > nowSec && p.expire_ts <= horizon) {
           expiring += p.remaining;
         }
       }
+      // issue #260：余额与包明细合计差额 > 1 时，明细行/到期日历会补一条「未随包
+      // 下发的积分」汇总条目 → KPI 同步 +1，三处口径一致
+      if ((a.balance ?? 0) - sumPkgs > UNPACKED_DIFF_EPS) packages += 1;
     }
     // 今日新增（D3）：有筛选时改走按账号推导（wbEarnedByDateFiltered，快照全局
     // earned 无账号维度不可拆 → 前端逐账号差分），无筛选维持原口径

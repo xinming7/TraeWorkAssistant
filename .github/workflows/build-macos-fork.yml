@@ -1,0 +1,109 @@
+name: Build macOS Fork DMG
+
+on:
+  push:
+    branches:
+      - feat/1-macos-latest-main
+      - macos-fork
+  workflow_dispatch:
+
+concurrency:
+  group: build-macos-fork-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-aarch64:
+    runs-on: macos-15
+    env:
+      MACOS_SELF_SIGNED_P12: ${{ secrets.MACOS_SELF_SIGNED_P12 }}
+      MACOS_SELF_SIGNED_P12_PASSWORD: ${{ secrets.MACOS_SELF_SIGNED_P12_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: ${{ runner.os }}-fork-aarch64-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-fork-aarch64-
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Run frontend tests
+        run: npm test
+
+      - name: Run Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Prepare signing identity
+        run: |
+          if [ -n "$MACOS_SELF_SIGNED_P12" ]; then
+            echo "$MACOS_SELF_SIGNED_P12" | base64 --decode > cert.p12
+            security create-keychain -p ci-keychain-pwd build.keychain
+            security default-keychain -s build.keychain
+            security list-keychain -d user -s build.keychain
+            security unlock-keychain -p ci-keychain-pwd build.keychain
+            security import cert.p12 -k build.keychain -P "$MACOS_SELF_SIGNED_P12_PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k ci-keychain-pwd build.keychain
+            IDENTITY=$(security find-identity -v -p codesigning build.keychain | grep '"' | head -n 1 | awk '{print $2}')
+            if [ -z "$IDENTITY" ]; then
+              echo "WARN: no codesigning identity, using ad-hoc"
+              echo "SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
+            else
+              echo "SIGNING_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+            fi
+            rm cert.p12
+          else
+            echo "SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
+          fi
+          node -e "const fs=require('fs');fs.writeFileSync('tauri.signing.conf.json',JSON.stringify({bundle:{macOS:{signingIdentity:process.env.SIGNING_IDENTITY}}},null,2))"
+
+      - name: Build aarch64 DMG
+        run: |
+          set -e
+          BUNDLE_DMG_DIR="src-tauri/target/aarch64-apple-darwin/release/bundle/dmg"
+          for attempt in 1 2 3; do
+            echo "::group::tauri build (attempt $attempt)"
+            set +e
+            npm run tauri build -- --target aarch64-apple-darwin --bundles dmg --config tauri.fork.conf.json --config tauri.signing.conf.json
+            status=$?
+            set -e
+            echo "::endgroup::"
+            if [ "$status" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit "$status"
+            fi
+            hdiutil detach "/Volumes/AI Work 助手 Fork" -force || true
+            rm -f "$BUNDLE_DMG_DIR"/rw.*.dmg || true
+            sleep 10
+          done
+
+      - name: Stage DMG
+        run: |
+          mkdir -p release/mac-fork
+          cp src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg release/mac-fork/
+
+      - name: Upload DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-work-assistant-fork-macos-aarch64
+          path: release/mac-fork/*.dmg
+          if-no-files-found: error

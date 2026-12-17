@@ -56,3 +56,5 @@ tauri.signing.conf.json
 out/
 target/
 
+
+# fork 发行配置（保留在仓库根目录，供 tauri CLI 读取）

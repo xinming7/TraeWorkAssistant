@@ -780,7 +780,7 @@ export default function GeneralSettingsPanel() {
               <input
                 type="number"
                 value={form.proxy_port}
-                onChange={(e) => update('proxy_port', Math.min(65535, Math.max(1, Number(e.target.value) || 8899)))}
+                onChange={(e) => update('proxy_port', Math.min(65535, Math.max(1, Number(e.target.value) || 8900)))}
                 className="input w-32"
                 min={1}
                 max={65535}
@@ -818,7 +818,7 @@ export default function GeneralSettingsPanel() {
               onChange={(e) => update('proxy_log_path', e.target.value.trim() || null)}
               placeholder={
                 platform === 'macos'
-                  ? '留空则默认 ~/Library/Application Support/AIWorkAssistant/logs'
+                  ? '留空则默认 ~/Library/Application Support/AIWorkAssistantFork/logs'
                   : '留空则默认 %APPDATA%\\AIWorkAssistant\\logs'
               }
               className="input"
