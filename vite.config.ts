@@ -3,6 +3,9 @@ import react from '@vitejs/plugin-react';
 
 export default defineConfig({
   plugins: [react()],
+  test: {
+    environment: 'jsdom',
+  },
   clearScreen: false,
   server: {
     // 端口由 scripts/dev-tauri.mjs 随机挑选（5000-6000）并经 VITE_PORT 传入，
